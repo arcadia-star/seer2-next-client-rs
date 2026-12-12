@@ -1,0 +1,17 @@
+file-menu-game-home = Game Home
+file-menu-game-home-local = Game Home (Server Test)
+debug-menu-network-monitor = Network Monitor
+cache-metrics-menu = Cache
+cache-metrics-refresh-manifest = Refresh Version Manifest
+cache-metrics-refresh-manifest-tooltip = Clear the in-memory version root and Bloom manifest so the next request fetches them again
+cache-metrics-clear-files = Clear Cache (File Cache) ⚠️
+cache-metrics-clear-files-tooltip = Delete downloaded encrypted Seer2 resource files
+cache-metrics-confirm-title = Confirm Operation
+cache-metrics-confirm-body = Clearing the file cache will reduce performance until resources are downloaded again. Continue?
+cache-metrics-confirm-yes = Yes
+cache-metrics-confirm-no = No
+cache-metrics-error-title = Operation Failed
+seer2-proxy-label = Local Proxy
+seer2-proxy-enable-tooltip = Select a local resource directory; local files take priority over the file cache and network
+seer2-proxy-disable-tooltip = Disable the local resource proxy and reload the game
+seer2-proxy-picker-title = Select Local Resource Proxy Directory (must contain the seer2 folder)

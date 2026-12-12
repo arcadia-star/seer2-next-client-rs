@@ -1,53 +1,38 @@
 #![deny(clippy::unwrap_used)]
-// By default, Windows creates an additional console window for our program.
-//
-//
-// This is silently ignored on non-windows systems.
-// See https://docs.microsoft.com/en-us/cpp/build/reference/subsystem?view=msvc-160 for details.
 #![windows_subsystem = "windows"]
 
-mod app;
+mod locale;
+mod network_monitor;
 mod seer2_virtual_http;
-mod backends;
-mod cli;
-mod custom_event;
-mod dbus;
-mod diagnostics;
-mod frame_deadline;
-mod gui;
-mod log;
-mod performance;
-mod player;
-mod preferences;
-#[cfg(feature = "tracy")]
-mod tracy;
-mod util;
-#[cfg(windows)]
-mod windows;
 
-use crate::preferences::GlobalPreferences;
-use anyhow::{Context, Error};
-use app::App;
-#[cfg(feature = "shell-completions")]
-use clap::CommandFactory;
+use crate::locale::text;
+use crate::network_monitor::NetworkMonitorWindow;
+use crate::seer2_virtual_http::{
+    Seer2VirtualHttp, clear_seer2_file_cache, reset_seer2_version_manifest, seer2_cache_metrics,
+};
+use anyhow::Error;
 use clap::Parser;
-use cli::Opt;
-use rfd::MessageDialogResult;
-use ruffle_core::StaticCallstack;
-use std::cell::RefCell;
-use std::env;
-use std::fs::File;
-use std::panic::PanicHookInfo;
-use tracing_subscriber::fmt::Layer;
-use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::util::SubscriberInitExt;
+use egui::{Button, Key, Widget};
+use rfd::{MessageButtons, MessageDialog, MessageLevel};
+use ruffle_desktop::custom_event::RuffleEvent;
+use ruffle_desktop::diagnostics::ProcessMetrics;
+use ruffle_desktop::extension::{
+    AppBranding, DesktopExtension, ExtensionAppContext, ExtensionMenuContext, NavigatorHookResult,
+};
+use ruffle_desktop::player::LaunchOptions;
+use ruffle_desktop::preferences::GlobalPreferences;
+use ruffle_frontend_utils::content::ContentDescriptor;
+use std::any::Any;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Instant;
+use unic_langid::LanguageIdentifier;
 use url::Url;
+use winit::event::WindowEvent;
+use winit::window::WindowId;
 
-thread_local! {
-    static CALLSTACK: RefCell<Option<StaticCallstack>> = RefCell::default();
-    static RENDER_INFO: RefCell<Option<String>> = RefCell::default();
-    static SWF_INFO: RefCell<Option<String>> = RefCell::default();
-}
+const SEER2_GAME_HOME_URL: &str = "http://seer2.client/seer2/Client.swf";
+const SEER2_PROXY_ROOT_PREF_KEY: &str = "seer2_proxy_root";
 
 #[cfg(feature = "tracy")]
 #[global_allocator]
@@ -128,7 +113,7 @@ mod counting_alloc {
 static GLOBAL: counting_alloc::CountingAllocator<mimalloc::MiMalloc> =
     counting_alloc::CountingAllocator(mimalloc::MiMalloc);
 
-pub(crate) fn rust_heap_stats() -> (u64, u64, u64) {
+fn rust_heap_stats() -> (u64, u64, u64) {
     #[cfg(not(feature = "tracy"))]
     {
         use std::sync::atomic::Ordering;
@@ -144,198 +129,487 @@ pub(crate) fn rust_heap_stats() -> (u64, u64, u64) {
     }
 }
 
-static RUFFLE_VERSION: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "-",
-    env!("CFG_RELEASE_CHANNEL"),
-    " (",
-    env!("VERGEN_GIT_SHA"),
-    " ",
-    env!("VERGEN_GIT_COMMIT_DATE"),
-    ")"
-);
+#[derive(Parser, Debug)]
+#[clap(
+    name = "Seer2 Next Client",
+    author,
+    version = ruffle_desktop::RUFFLE_VERSION,
+    subcommand_negates_reqs = true
+)]
+struct Seer2Opt {
+    #[clap(flatten)]
+    ruffle: ruffle_desktop::cli::Opt,
 
-fn truncate_to_line_boundary(text: String, max_len: usize) -> String {
-    if text.len() <= max_len {
-        return text;
-    }
-    let mut truncated = String::with_capacity(max_len + 10);
-    for line in text.lines() {
-        if truncated.len() + line.len() > max_len {
-            break;
-        }
-        truncated.push_str(line);
-        truncated.push('\n');
-    }
-    format!("{truncated}[...]")
+    /// Intercept Seer2 HTTP requests in-process without opening a local port.
+    #[clap(long, action)]
+    seer2_virtual_http: bool,
+
+    /// Local resource proxy directory for Seer2 virtual HTTP.
+    #[clap(long)]
+    seer2_proxy_root: Option<PathBuf>,
+
+    /// Directory used to store compatible Seer2 encrypted cache files.
+    #[clap(long)]
+    seer2_cache_directory: Option<PathBuf>,
 }
 
-fn panic_hook(info: &PanicHookInfo) {
-    CALLSTACK.with(|callstack| {
-        if let Some(callstack) = &*callstack.borrow() {
-            callstack.avm2(|callstack| println!("AVM2 stack trace: {callstack}"))
-        }
-    });
+enum Seer2Event {
+    OpenNetworkMonitor,
+    BrowseSeer2ProxyRoot,
+    SetSeer2ProxyRoot(Option<PathBuf>),
+}
 
-    let message = info.payload_as_str().unwrap_or("panic occurred");
+struct Seer2Extension {
+    virtual_http_enabled: bool,
+    cli_proxy_root: Option<PathBuf>,
+    proxy_root_override: Option<Option<PathBuf>>,
+    cache_directory_override: Option<PathBuf>,
+    active_virtual_http: Option<Seer2VirtualHttp>,
+    network_monitor_window: Option<NetworkMonitorWindow>,
+    confirm_clear_file_cache: bool,
+    focus_clear_file_cache_no: bool,
+}
 
-    if rfd::MessageDialog::new()
-        .set_level(rfd::MessageLevel::Error)
-        .set_title("Ruffle")
-        .set_description(format!(
-            "Ruffle has encountered a fatal error, this is a bug.\n\n\
-            {message}\n\n\
-            Please report this to us so that we can fix it. Thank you!\n\
-            Pressing Yes will open a browser window."
-        ))
-        .set_buttons(rfd::MessageButtons::YesNo)
-        .show()
-        == MessageDialogResult::Yes
-    {
-        let backtrace = std::backtrace::Backtrace::force_capture();
-        let panic_text = format!("```\n{info}\n\nStack trace:\n{backtrace}\n```");
-
-        // The URL cannot be too long.
-        let panic_text = truncate_to_line_boundary(panic_text, 2048);
-
-        let mut params = vec![
-            ("panic_text", panic_text),
-            ("platform", "Desktop app".to_string()),
-            ("operating_system", os_info::get().to_string()),
-            ("ruffle_version", RUFFLE_VERSION.to_string()),
-        ];
-        let mut extra_info = vec![];
-        SWF_INFO.with(|i| {
-            if let Some(swf_name) = i.take() {
-                extra_info.push(format!("Filename: {swf_name}\n"));
-                params.push(("title", format!("Crash on {swf_name}")));
-            }
-        });
-        CALLSTACK.with(|callstack| {
-            if let Some(callstack) = &*callstack.borrow() {
-                callstack.avm2(|callstack| {
-                    extra_info.push(format!("### AVM2 Callstack\n```{callstack}\n```\n"));
-                });
-            }
-        });
-        RENDER_INFO.with(|i| {
-            if let Some(render_info) = i.take() {
-                extra_info.push(format!("### Render Info\n{render_info}\n"));
-            }
-        });
-        if !extra_info.is_empty() {
-            params.push(("extra_info", extra_info.join("\n")));
-        }
-        if let Ok(url) = Url::parse_with_params(
-            "https://github.com/ruffle-rs/ruffle/issues/new?assignees=&labels=bug&template=crash_report.yml",
-            &params,
-        ) {
-            let _ = webbrowser::open(url.as_str());
+impl Seer2Extension {
+    fn new(opt: &Seer2Opt) -> Self {
+        Self {
+            virtual_http_enabled: opt.seer2_virtual_http,
+            cli_proxy_root: opt.seer2_proxy_root.clone(),
+            proxy_root_override: None,
+            cache_directory_override: opt.seer2_cache_directory.clone(),
+            active_virtual_http: None,
+            network_monitor_window: None,
+            confirm_clear_file_cache: false,
+            focus_clear_file_cache_no: false,
         }
     }
+
+    fn effective_proxy_root(&self, preferences: &GlobalPreferences) -> Option<PathBuf> {
+        if let Some(override_val) = &self.proxy_root_override {
+            return override_val.clone();
+        }
+        self.cli_proxy_root.clone().or_else(|| {
+            preferences
+                .custom_string(SEER2_PROXY_ROOT_PREF_KEY)
+                .filter(|value| !value.trim().is_empty())
+                .map(PathBuf::from)
+        })
+    }
+
+    fn is_seer2_game(&self, content: Option<&(ContentDescriptor, LaunchOptions)>) -> bool {
+        self.active_virtual_http.is_some()
+            && content.is_some_and(|(descriptor, _)| is_seer2_client_url(&descriptor.url))
+    }
+
+    fn open_game_home(&mut self, ctx: &ExtensionMenuContext<'_>, local_server_test: bool) {
+        self.virtual_http_enabled = true;
+        let options = ctx.default_launch_options.clone();
+        let mut url = Url::parse(SEER2_GAME_HOME_URL).expect("Seer2 game home URL should be valid");
+        if local_server_test {
+            url.query_pairs_mut().append_pair("local", "ture");
+        }
+        let _ = ctx.event_loop.send_event(RuffleEvent::Open(
+            ContentDescriptor::new_remote(url),
+            Box::new(options),
+        ));
+    }
+
+    fn cache_metrics_menu(&mut self, locale: &LanguageIdentifier, ui: &mut egui::Ui) {
+        ui.menu_button(text(locale, "cache-metrics-menu"), |ui| {
+            if ui
+                .button(text(locale, "cache-metrics-refresh-manifest"))
+                .on_hover_text(text(locale, "cache-metrics-refresh-manifest-tooltip"))
+                .clicked()
+            {
+                reset_seer2_version_manifest();
+                tracing::info!("Reset the cached Seer2 version root and Bloom manifest");
+                ui.close();
+            }
+            if ui
+                .button(text(locale, "cache-metrics-clear-files"))
+                .on_hover_text(text(locale, "cache-metrics-clear-files-tooltip"))
+                .clicked()
+            {
+                ui.close();
+                self.confirm_clear_file_cache = true;
+                self.focus_clear_file_cache_no = true;
+            }
+        });
+    }
+
+    fn seer2_proxy_button(&self, ctx: &ExtensionMenuContext<'_>, ui: &mut egui::Ui) {
+        let locale = ctx.locale;
+        let proxy_root = self.effective_proxy_root(ctx.preferences);
+        let label = if let Some(proxy_root) = &proxy_root {
+            format!(
+                "{}({})",
+                text(locale, "seer2-proxy-label"),
+                proxy_root.display()
+            )
+        } else {
+            text(locale, "seer2-proxy-label").to_string()
+        };
+        let tooltip = if proxy_root.is_some() {
+            text(locale, "seer2-proxy-disable-tooltip")
+        } else {
+            text(locale, "seer2-proxy-enable-tooltip")
+        };
+        let can_change = ctx.currently_opened.is_some() && self.active_virtual_http.is_some();
+
+        if ui
+            .add_enabled(can_change, Button::new(label))
+            .on_hover_text(tooltip)
+            .clicked()
+        {
+            ui.close();
+            let event = if proxy_root.is_some() {
+                Seer2Event::SetSeer2ProxyRoot(None)
+            } else {
+                Seer2Event::BrowseSeer2ProxyRoot
+            };
+            let _ = ctx
+                .event_loop
+                .send_event(RuffleEvent::Extension(Box::new(event)));
+        }
+    }
+
+    fn show_clear_file_cache_confirmation(
+        &mut self,
+        ctx: &ExtensionMenuContext<'_>,
+        egui_ctx: &egui::Context,
+    ) {
+        if !self.confirm_clear_file_cache {
+            return;
+        }
+
+        let locale = ctx.locale;
+        let request_no_focus = std::mem::take(&mut self.focus_clear_file_cache_no);
+        let mut keep_open = true;
+        let mut confirmed = false;
+        let mut rejected = false;
+        egui::Window::new(text(locale, "cache-metrics-confirm-title"))
+            .open(&mut keep_open)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .collapsible(false)
+            .resizable(false)
+            .show(egui_ctx, |ui| {
+                ui.label(text(locale, "cache-metrics-confirm-body"));
+                ui.add_space(8.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let no = ui.button(text(locale, "cache-metrics-confirm-no"));
+                    if request_no_focus {
+                        no.request_focus();
+                    }
+                    rejected = no.clicked();
+                    confirmed = ui
+                        .button(text(locale, "cache-metrics-confirm-yes"))
+                        .clicked();
+                });
+            });
+
+        rejected |= egui_ctx.input(|input| input.key_pressed(Key::Escape));
+        if confirmed {
+            self.confirm_clear_file_cache = false;
+            self.clear_file_cache(ctx);
+        } else if rejected || !keep_open {
+            self.confirm_clear_file_cache = false;
+        }
+    }
+
+    fn clear_file_cache(&self, ctx: &ExtensionMenuContext<'_>) {
+        let options = ctx
+            .currently_opened
+            .map(|(_, options)| options)
+            .unwrap_or(ctx.default_launch_options);
+        let directory = self
+            .cache_directory_override
+            .clone()
+            .unwrap_or_else(|| options.cache_directory.join("seer2"));
+        match clear_seer2_file_cache(&directory) {
+            Ok(result) if result.failed_files == 0 => tracing::info!(
+                "Cleared {} Seer2 file-cache entries ({} bytes) from {}",
+                result.removed_files,
+                result.removed_bytes,
+                directory.display()
+            ),
+            Ok(result) => {
+                let error = format!(
+                    "Removed {} cache files, but {} files could not be removed.",
+                    result.removed_files, result.failed_files
+                );
+                tracing::warn!("{error}");
+                show_cache_error(ctx.locale, &error);
+            }
+            Err(error) => {
+                tracing::error!(
+                    "Failed to clear Seer2 file cache {}: {error}",
+                    directory.display()
+                );
+                show_cache_error(ctx.locale, &error.to_string());
+            }
+        }
+    }
+}
+
+impl DesktopExtension for Seer2Extension {
+    fn branding(&self) -> AppBranding {
+        AppBranding {
+            app_name: "Seer2 Next Client",
+            dir_name: "seer2-next-client-rs",
+            default_log_filter: "warn,ruffle=info,seer2_next_client_rs=info,avm_trace=info",
+        }
+    }
+
+    fn extra_process_metrics(&self) -> Option<String> {
+        let (rust_live_bytes, rust_peak_bytes, rust_allocs) = rust_heap_stats();
+        Some(format!(
+            "rust_live_mb={:.1} rust_peak_mb={:.1} rust_allocs={}",
+            rust_live_bytes as f64 / 1_048_576.0,
+            rust_peak_bytes as f64 / 1_048_576.0,
+            rust_allocs,
+        ))
+    }
+
+    fn configure_navigator(
+        &mut self,
+        movie_url: &Url,
+        opt: &LaunchOptions,
+        preferences: &GlobalPreferences,
+    ) -> NavigatorHookResult {
+        self.active_virtual_http = None;
+        let is_seer2_host = is_seer2_client_url(movie_url);
+        if movie_url.scheme() == "http" && (self.virtual_http_enabled || is_seer2_host) {
+            let cache_directory = self
+                .cache_directory_override
+                .clone()
+                .unwrap_or_else(|| opt.cache_directory.join("seer2"));
+            let proxy_root = self.effective_proxy_root(preferences);
+            match Seer2VirtualHttp::new(movie_url, cache_directory.clone(), proxy_root) {
+                Ok(interceptor) => {
+                    tracing::info!(
+                        "Seer2 virtual HTTP enabled for {movie_url}; cache: {}",
+                        cache_directory.display()
+                    );
+                    self.active_virtual_http = Some(interceptor.clone());
+                    return NavigatorHookResult {
+                        request_interceptor: Some(Rc::new(interceptor)),
+                        auto_allow_sockets: is_seer2_host,
+                    };
+                }
+                Err(error) => {
+                    tracing::error!("Could not enable Seer2 virtual HTTP: {error}");
+                }
+            }
+        }
+        NavigatorHookResult::default()
+    }
+
+    fn on_movie_closed(&mut self) {
+        self.active_virtual_http = None;
+        self.confirm_clear_file_cache = false;
+        self.focus_clear_file_cache_no = false;
+    }
+
+    fn file_menu_top_items(&mut self, ctx: &ExtensionMenuContext<'_>, ui: &mut egui::Ui) {
+        if Button::new(text(ctx.locale, "file-menu-game-home"))
+            .ui(ui)
+            .clicked()
+        {
+            ui.close();
+            self.open_game_home(ctx, false);
+        }
+        if Button::new(text(ctx.locale, "file-menu-game-home-local"))
+            .ui(ui)
+            .clicked()
+        {
+            ui.close();
+            self.open_game_home(ctx, true);
+        }
+        ui.separator();
+    }
+
+    fn debug_menu_items(&mut self, ctx: &ExtensionMenuContext<'_>, ui: &mut egui::Ui) {
+        ui.separator();
+        if Button::new(text(ctx.locale, "debug-menu-network-monitor"))
+            .ui(ui)
+            .clicked()
+        {
+            ui.close();
+            let _ = ctx
+                .event_loop
+                .send_event(RuffleEvent::Extension(Box::new(
+                    Seer2Event::OpenNetworkMonitor,
+                )));
+        }
+    }
+
+    fn extra_menu_bar_items(&mut self, ctx: &ExtensionMenuContext<'_>, ui: &mut egui::Ui) {
+        if !ctx.player_active || !self.is_seer2_game(ctx.currently_opened) {
+            self.confirm_clear_file_cache = false;
+            self.focus_clear_file_cache_no = false;
+            return;
+        }
+        self.cache_metrics_menu(ctx.locale, ui);
+        self.seer2_proxy_button(ctx, ui);
+    }
+
+    fn show_extra_overlays(&mut self, ctx: &ExtensionMenuContext<'_>, egui_ctx: &egui::Context) {
+        if ctx.player_active && self.is_seer2_game(ctx.currently_opened) {
+            self.show_clear_file_cache_confirmation(ctx, egui_ctx);
+        }
+    }
+
+    fn should_show_metrics_overlay(
+        &self,
+        content: Option<&(ContentDescriptor, LaunchOptions)>,
+    ) -> bool {
+        self.is_seer2_game(content)
+    }
+
+    fn metrics_overlay_text(
+        &self,
+        fps: f64,
+        process: Option<ProcessMetrics>,
+        _content: Option<&(ContentDescriptor, LaunchOptions)>,
+    ) -> Option<String> {
+        let cpu = process
+            .and_then(|p| p.cpu_percent)
+            .map(|v| format!("{v:.1}%"))
+            .unwrap_or_else(|| "—".into());
+        let memory = process
+            .map(|p| format!("{:.0} MiB", p.working_set_bytes as f64 / 1_048_576.0))
+            .unwrap_or_else(|| "—".into());
+        let cache = seer2_cache_metrics();
+        Some(format!(
+            "FPS {fps:.1}   CPU {cpu}   Memory {memory}\n\
+             Hit {}   Expired {}   Fetch {}   Cached {}\n\
+             Checked {}   Unchanged {}   Changed {}   Proxy {}",
+            cache.hit,
+            cache.expired,
+            cache.fetch,
+            cache.cached,
+            cache.checked,
+            cache.unchanged,
+            cache.changed,
+            cache.proxy,
+        ))
+    }
+
+    fn handle_extension_event(
+        &mut self,
+        event: Box<dyn Any + Send>,
+        ctx: &mut ExtensionAppContext<'_>,
+    ) {
+        let Ok(event) = event.downcast::<Seer2Event>() else {
+            return;
+        };
+        match *event {
+            Seer2Event::OpenNetworkMonitor => {
+                if let Some(window) = &self.network_monitor_window {
+                    window.focus();
+                } else {
+                    match NetworkMonitorWindow::new(
+                        ctx.event_loop,
+                        ctx.descriptors.clone(),
+                        ctx.font_database,
+                        ctx.preferences.language(),
+                        ctx.preferences.theme_preference(),
+                    ) {
+                        Ok(window) => self.network_monitor_window = Some(window),
+                        Err(error) => {
+                            tracing::error!("Unable to open the network monitor: {error:#}")
+                        }
+                    }
+                }
+            }
+            Seer2Event::BrowseSeer2ProxyRoot => {
+                let event_loop = ctx.event_loop_proxy.clone();
+                let picker = ctx.file_picker.clone();
+                let title = text(&ctx.preferences.language(), "seer2-proxy-picker-title").into_owned();
+                tokio::spawn(async move {
+                    if let Some(directory) = picker.pick_directory_with_title(&title).await {
+                        let _ = event_loop.send_event(RuffleEvent::Extension(Box::new(
+                            Seer2Event::SetSeer2ProxyRoot(Some(directory)),
+                        )));
+                    }
+                });
+            }
+            Seer2Event::SetSeer2ProxyRoot(proxy_root) => {
+                let stored = proxy_root
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned());
+                if let Err(error) = ctx.preferences.write_preferences(|writer| {
+                    writer.set_custom_string(SEER2_PROXY_ROOT_PREF_KEY, stored);
+                }) {
+                    tracing::warn!("Unable to persist the Seer2 proxy directory: {error:#}");
+                }
+                self.proxy_root_override = Some(proxy_root.clone());
+                if let Some(virtual_http) = &self.active_virtual_http {
+                    virtual_http.set_proxy_root(proxy_root.clone());
+                }
+                if let Some(proxy_root) = proxy_root {
+                    tracing::info!(
+                        "Enabled the Seer2 local resource proxy at {}",
+                        proxy_root.display()
+                    );
+                } else {
+                    tracing::info!("Disabled the Seer2 local resource proxy");
+                }
+            }
+        }
+    }
+
+    fn handle_secondary_window_event(&mut self, window_id: WindowId, event: &WindowEvent) -> bool {
+        if self
+            .network_monitor_window
+            .as_ref()
+            .is_some_and(|window| window.id() == window_id)
+        {
+            if matches!(event, WindowEvent::CloseRequested) {
+                self.network_monitor_window = None;
+            } else if let Some(window) = &mut self.network_monitor_window {
+                window.window_event(event);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn about_to_wait(&mut self) -> Option<Instant> {
+        self.network_monitor_window
+            .as_mut()
+            .map(|window| window.about_to_wait())
+    }
+
+    fn on_exit(&mut self) {
+        let _ = self.network_monitor_window.take();
+    }
+}
+
+fn is_seer2_client_url(url: &Url) -> bool {
+    url.scheme() == "http"
+        && url.host_str().is_some_and(|host| {
+            host.trim_end_matches('.')
+                .eq_ignore_ascii_case("seer2.client")
+        })
+}
+
+fn show_cache_error(locale: &LanguageIdentifier, error: &str) {
+    MessageDialog::new()
+        .set_level(MessageLevel::Error)
+        .set_title(text(locale, "cache-metrics-error-title"))
+        .set_description(error)
+        .set_buttons(MessageButtons::Ok)
+        .show();
 }
 
 fn main() -> Result<(), Error> {
-    let prev_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        prev_hook(info);
-        panic_hook(info);
-    }));
-
-    #[cfg(windows)]
-    let _console = windows::Console::attach();
-
-    let mut opt = Opt::parse();
-    if opt.movie_url.is_none() {
-        opt.movie_url = Some(Url::parse(crate::gui::menu_bar::SEER2_GAME_HOME_URL)?);
+    let mut opt = Seer2Opt::parse();
+    if opt.ruffle.movie_url.is_none() {
+        opt.ruffle.movie_url = Some(Url::parse(SEER2_GAME_HOME_URL)?);
         opt.seer2_virtual_http = true;
     }
 
-    #[cfg(feature = "shell-completions")]
-    if let Some(shell) = opt.completions {
-        let mut cmd = Opt::command();
-        clap_complete::generate(shell, &mut cmd, "ruffle", &mut std::io::stdout());
-        return Ok(());
-    }
-
-    let preferences = GlobalPreferences::load(opt)?;
-
-    let logs_path = &preferences.cli.cache_directory.join("log");
-    let log_path = preferences.log_filename_pattern().create_path(logs_path);
-    if let Some(parent) = log_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    if let Err(err) = migrate_logs(&preferences, logs_path) {
-        tracing::warn!("Failed to migrate logs: {}", err);
-    }
-
-    // [NA] `_guard` cannot be `_` or it'll immediately drop
-    // https://docs.rs/tracing-appender/latest/tracing_appender/non_blocking/index.html
-    let (non_blocking_file, _file_guard) = tracing_appender::non_blocking(File::create(log_path)?);
-    let (non_blocking_stdout, _stdout_guard) = tracing_appender::non_blocking(std::io::stdout());
-
-    let env_filter = tracing_subscriber::EnvFilter::builder().parse_lossy(
-        env::var("RUST_LOG")
-            .as_deref()
-            .unwrap_or("warn,ruffle=info,seer2_next_client_rs=info,avm_trace=info"),
-    );
-
-    let subscriber = tracing_subscriber::registry()
-        .with(env_filter)
-        .with(Layer::new().with_writer(non_blocking_stdout))
-        .with(Layer::new().with_writer(non_blocking_file).with_ansi(false));
-
-    #[cfg(feature = "tracy")]
-    let subscriber = {
-        let tracy_subscriber = tracing_tracy::TracyLayer::new(tracy::RuffleTracyConfig::default());
-        subscriber.with(tracy_subscriber)
-    };
-
-    subscriber.init();
-
-    let result = App::new(preferences).and_then(|(mut app, event_loop)| {
-        event_loop.run_app(&mut app).context("Event loop failure")
-    });
-
-    #[cfg(windows)]
-    if let Err(error) = &result {
-        eprintln!("{:?}", error)
-    }
-
-    result
-}
-
-/// Move logs from config directory into proper log directory.
-///
-/// This exists because in older versions Ruffle created log files in the config directory.
-///
-/// TODO Remove this after some time.
-fn migrate_logs(
-    preferences: &GlobalPreferences,
-    log_path: &std::path::Path,
-) -> std::io::Result<()> {
-    tracing::debug!("Migrating logs from config directory to log directory");
-    let config_path = &preferences.cli.config;
-    let paths = std::fs::read_dir(config_path)?;
-
-    for dir in paths.flatten() {
-        if dir.file_name().as_encoded_bytes().ends_with(b".log") {
-            let src = dir.path();
-            let dest = log_path.join(dir.file_name());
-            tracing::info!(
-                "Moving log file {} -> {}",
-                src.to_string_lossy(),
-                dest.to_string_lossy()
-            );
-            if let Err(err) = std::fs::rename(&src, &dest) {
-                tracing::warn!(
-                    "Failed to move log file {} -> {}: {err}",
-                    src.to_string_lossy(),
-                    dest.to_string_lossy()
-                )
-            }
-        }
-    }
-
-    Ok(())
+    let extension = Box::new(Seer2Extension::new(&opt));
+    ruffle_desktop::run_with_extension(opt.ruffle, extension)
 }
