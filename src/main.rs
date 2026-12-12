@@ -54,6 +54,96 @@ thread_local! {
 static GLOBAL: tracing_tracy::client::ProfiledAllocator<std::alloc::System> =
     tracing_tracy::client::ProfiledAllocator::new(std::alloc::System, 0);
 
+#[cfg(not(feature = "tracy"))]
+mod counting_alloc {
+    use std::alloc::{GlobalAlloc, Layout};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub static RUST_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub static RUST_PEAK_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub static RUST_LIVE_ALLOCS: AtomicU64 = AtomicU64::new(0);
+
+    pub struct CountingAllocator<A>(pub A);
+
+    #[inline]
+    fn record_add(bytes: u64) {
+        let now = RUST_LIVE_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        let mut peak = RUST_PEAK_BYTES.load(Ordering::Relaxed);
+        while now > peak {
+            match RUST_PEAK_BYTES.compare_exchange_weak(
+                peak,
+                now,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => peak = actual,
+            }
+        }
+    }
+
+    unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAllocator<A> {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let ptr = unsafe { self.0.alloc(layout) };
+            if !ptr.is_null() {
+                record_add(layout.size() as u64);
+                RUST_LIVE_ALLOCS.fetch_add(1, Ordering::Relaxed);
+            }
+            ptr
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            let ptr = unsafe { self.0.alloc_zeroed(layout) };
+            if !ptr.is_null() {
+                record_add(layout.size() as u64);
+                RUST_LIVE_ALLOCS.fetch_add(1, Ordering::Relaxed);
+            }
+            ptr
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { self.0.dealloc(ptr, layout) };
+            RUST_LIVE_BYTES.fetch_sub(layout.size() as u64, Ordering::Relaxed);
+            RUST_LIVE_ALLOCS.fetch_sub(1, Ordering::Relaxed);
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let new_ptr = unsafe { self.0.realloc(ptr, layout, new_size) };
+            if !new_ptr.is_null() {
+                let old_size = layout.size() as u64;
+                let new_sz = new_size as u64;
+                if new_sz >= old_size {
+                    record_add(new_sz - old_size);
+                } else {
+                    RUST_LIVE_BYTES.fetch_sub(old_size - new_sz, Ordering::Relaxed);
+                }
+            }
+            new_ptr
+        }
+    }
+}
+
+#[cfg(not(feature = "tracy"))]
+#[global_allocator]
+static GLOBAL: counting_alloc::CountingAllocator<mimalloc::MiMalloc> =
+    counting_alloc::CountingAllocator(mimalloc::MiMalloc);
+
+pub(crate) fn rust_heap_stats() -> (u64, u64, u64) {
+    #[cfg(not(feature = "tracy"))]
+    {
+        use std::sync::atomic::Ordering;
+        (
+            counting_alloc::RUST_LIVE_BYTES.load(Ordering::Relaxed),
+            counting_alloc::RUST_PEAK_BYTES.load(Ordering::Relaxed),
+            counting_alloc::RUST_LIVE_ALLOCS.load(Ordering::Relaxed),
+        )
+    }
+    #[cfg(feature = "tracy")]
+    {
+        (0, 0, 0)
+    }
+}
+
 static RUFFLE_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     "-",

@@ -610,12 +610,16 @@ fn format_process_metrics(metrics: ProcessMetrics) -> String {
         .cpu_percent
         .map(|value| format!("{value:.1}"))
         .unwrap_or_else(|| "n/a".to_string());
+    let (rust_live_bytes, rust_peak_bytes, rust_allocs) = crate::rust_heap_stats();
 
     format!(
-        "rss_mb={:.1} peak_rss_mb={:.1} private_mb={:.1} cpu_percent={}",
+        "rss_mb={:.1} peak_rss_mb={:.1} private_mb={:.1} rust_live_mb={:.1} rust_peak_mb={:.1} rust_allocs={} cpu_percent={}",
         bytes_to_mb(metrics.working_set_bytes),
         bytes_to_mb(metrics.peak_working_set_bytes),
         bytes_to_mb(metrics.private_bytes),
+        bytes_to_mb(rust_live_bytes),
+        bytes_to_mb(rust_peak_bytes),
+        rust_allocs,
         cpu,
     )
 }
