@@ -354,7 +354,11 @@ impl Seer2Extension {
 impl DesktopExtension for Seer2Extension {
     fn branding(&self) -> AppBranding {
         AppBranding {
-            app_name: "Seer2 Next Client",
+            app_name: if cfg!(feature = "demo120") {
+                "Seer2 Next Client [demo120]"
+            } else {
+                "Seer2 Next Client"
+            },
             dir_name: "seer2-next-client-rs",
             default_log_filter: "warn,ruffle=info,seer2_next_client_rs=info,avm_trace=info",
         }
@@ -480,8 +484,13 @@ impl DesktopExtension for Seer2Extension {
             .map(|p| format!("{:.0} MiB", p.working_set_bytes as f64 / 1_048_576.0))
             .unwrap_or_else(|| "—".into());
         let cache = seer2_cache_metrics();
+        let fps_label = if cfg!(feature = "demo120") {
+            "Render"
+        } else {
+            "FPS"
+        };
         Some(format!(
-            "FPS {fps:.1}   CPU {cpu}   Memory {memory}\n\
+            "{fps_label} {fps:.1}   CPU {cpu}   Memory {memory}\n\
              Hit {}   Expired {}   Fetch {}   Cached {}\n\
              Checked {}   Unchanged {}   Changed {}   Proxy {}",
             cache.hit,

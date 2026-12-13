@@ -52,6 +52,7 @@ OriginalFilename = "seer2-next-client-rs.exe"
 
 [features]
 default = []
+demo120 = ["ruffle_desktop/demo120"]
 shell-completions = ["ruffle_desktop/shell-completions"]
 jpegxr = ["ruffle_desktop/jpegxr"]
 avm2_debug = ["ruffle_desktop/avm2_debug"]
