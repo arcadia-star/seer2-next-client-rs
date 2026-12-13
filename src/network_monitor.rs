@@ -365,6 +365,7 @@ impl NetworkMonitorView {
         match self.page {
             Page::Help => {
                 egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.set_max_width(ui.available_width().min(760.0));
                     for (heading, messages) in [(
                         "rules-title",
                         &[
@@ -375,49 +376,66 @@ impl NetworkMonitorView {
                         ][..],
                     )] {
                         ui.strong(t(heading));
+                        ui.add_space(2.0);
                         for &message in messages {
                             ui.label(t(message));
                         }
                         ui.add_space(10.0);
                     }
-                    ui.strong(t("help-examples"));
-                    ui.label(t("help-input"));
-                    ui.code("http://seer2.client/seer2/res/pet/516.swf?v=123");
-                    for (expr, target, key) in [
-                        ("/seer2/", "http://example.com/2", "example-fixed"),
-                        ("/seer2/(.*)", "http://example.com/2/$1", "example-url"),
-                        (
-                            r"regex:/seer2/res/([^/]+)/(\d+)\.swf",
-                            "https://example.com/$2/$1.swf",
-                            "example-groups",
-                        ),
-                        (
-                            "regex:/seer2/(.*)",
-                            r"D:\sync\seer2.61.com\$1",
-                            "example-file",
-                        ),
-                    ] {
-                        ui.add_space(5.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.code(expr);
-                            ui.label("→");
-                            ui.code(target);
+                    egui::Frame::group(ui.style())
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.strong(t("help-examples"));
+                            ui.add_space(2.0);
+                            ui.label(t("help-input"));
+                            ui.code("http://seer2.client/seer2/res/pet/516.swf?v=123");
+                            for (expr, target, key) in [
+                                ("/seer2/", "http://example.com/2", "example-fixed"),
+                                ("/seer2/(.*)", "http://example.com/2/$1", "example-url"),
+                                (
+                                    r"regex:/seer2/res/([^/]+)/(\d+)\.swf",
+                                    "https://example.com/$2/$1.swf",
+                                    "example-groups",
+                                ),
+                                (
+                                    "regex:/seer2/(.*)",
+                                    r"D:\sync\seer2.61.com\$1",
+                                    "example-file",
+                                ),
+                            ] {
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.code(expr);
+                                    ui.label("→");
+                                    ui.code(target);
+                                });
+                                ui.weak(t(key));
+                            }
                         });
-                        ui.label(t(key));
-                    }
                     for (heading, messages) in [
                         ("farx-import", ["help-farx", "help-limit"]),
                         ("rules-requests", ["help-details", "help-privacy"]),
                     ] {
                         ui.add_space(10.0);
                         ui.strong(t(heading));
+                        ui.add_space(2.0);
                         for key in messages {
                             ui.label(t(key));
                         }
                     }
                     ui.add_space(10.0);
-                    ui.strong(t("help-config"));
-                    ui.label(self.editor.config_path());
+                    let config_path = self.editor.config_path();
+                    ui.horizontal(|ui| {
+                        ui.strong(t("help-config"));
+                        if ui.button(t("monitor-copy-path")).clicked() {
+                            ui.ctx().copy_text(config_path.clone());
+                        }
+                    });
+                    ui.add(
+                        Label::new(egui::RichText::new(&config_path).monospace())
+                            .selectable(true)
+                            .wrap(),
+                    );
                 });
                 return;
             }
@@ -453,22 +471,27 @@ impl NetworkMonitorView {
             })
             .count();
         ui.horizontal(|ui| {
+            let right_reserve = if failed > 0 { 165.0 } else { 95.0 };
+            let input_width = (ui.available_width() - right_reserve - 64.0).clamp(140.0, 440.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.filter)
-                    .desired_width((ui.available_width() - 245.0).clamp(110.0, 420.0))
+                    .desired_width(input_width)
                     .hint_text(t("network-monitor-filter")),
             );
             if ui.button(t("network-monitor-clear")).clicked() {
                 seer2_network_monitor().clear();
                 self.selected_request = None;
+                self.hex = None;
             }
-            ui.weak(format!("{} / {}", visible.len(), records.len()));
-            if failed > 0 {
-                ui.colored_label(
-                    ui.visuals().error_fg_color,
-                    format!("{} {}", t("network-monitor-failed"), failed),
-                );
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if failed > 0 {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        format!("{} {}", t("network-monitor-failed"), failed),
+                    );
+                }
+                ui.weak(format!("{} / {}", visible.len(), records.len()));
+            });
         });
         ui.separator();
         if let Some(id) = self.selected_request {
@@ -551,6 +574,11 @@ impl NetworkMonitorView {
                     }
                     if self.selected_request == Some(record.id) {
                         response.context_menu(|ui| {
+                            if ui.button(t("monitor-copy-url")).clicked() {
+                                ui.ctx().copy_text(record.url.clone());
+                                ui.close();
+                            }
+                            ui.separator();
                             if self.rule_actions(locale, ui, record) {
                                 ui.close();
                             }
@@ -653,10 +681,7 @@ impl NetworkMonitorView {
         record: &NetworkRequestRecord,
     ) {
         let t = |id: &'static str| text(locale, id);
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("×").clicked() {
-                self.selected_request = None;
-            }
+        ui.horizontal(|ui| {
             for (tab, key) in [
                 (Detail::Overview, "monitor-overview"),
                 (Detail::RequestHeaders, "monitor-request-headers"),
@@ -668,6 +693,12 @@ impl NetworkMonitorView {
                     self.hex = None;
                 }
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("×").on_hover_text(t("monitor-close")).clicked() {
+                    self.selected_request = None;
+                    self.hex = None;
+                }
+            });
         });
         ui.separator();
         let scroll = egui::ScrollArea::vertical()
@@ -675,31 +706,59 @@ impl NetworkMonitorView {
             .id_salt(("detail", self.detail, record.id));
         if self.detail == Detail::Overview {
             scroll.show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
                     ui.strong(&record.method);
-                    ui.label(format_started_at(record.started_at_millis));
-                    ui.label(format_duration(record.duration_millis));
-                    if ui.button(t("monitor-copy-url")).clicked() {
-                        ui.ctx().copy_text(record.url.clone());
+                    if let Some(status) = record.status {
+                        ui.colored_label(status_color(record), status.to_string());
                     }
-                    self.rule_actions(locale, ui, record);
+                    ui.weak(record.source.as_str());
+                    ui.weak(format_duration(record.duration_millis));
+                    if let Some(bytes) = record.response_bytes {
+                        ui.weak(format_bytes(Some(bytes)));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.rule_actions_rtl(locale, ui, record);
+                        if ui.button(t("monitor-copy-url")).clicked() {
+                            ui.ctx().copy_text(record.url.clone());
+                        }
+                    });
                 });
-                ui.add(Label::new(&record.url).selectable(true).wrap());
-                if let Some(upstream) = &record.upstream_url {
-                    let key = if matches!(
-                        record.source,
-                        NetworkRequestSource::FileRule | NetworkRequestSource::Rewrite
-                    ) {
-                        "rules-target"
-                    } else {
-                        "network-monitor-upstream"
-                    };
-                    ui.strong(t(key));
-                    ui.add(Label::new(upstream).selectable(true).wrap());
-                }
-                if let Some(error) = &record.error {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
+                ui.add_space(6.0);
+                egui::Grid::new(("overview-grid", record.id))
+                    .num_columns(2)
+                    .spacing([12.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.strong(t("network-monitor-url"));
+                        ui.add(Label::new(&record.url).selectable(true).wrap());
+                        ui.end_row();
+                        if let Some(upstream) = &record.upstream_url {
+                            let key = if matches!(
+                                record.source,
+                                NetworkRequestSource::FileRule | NetworkRequestSource::Rewrite
+                            ) {
+                                "rules-target"
+                            } else {
+                                "network-monitor-upstream"
+                            };
+                            ui.strong(t(key));
+                            ui.add(Label::new(upstream).selectable(true).wrap());
+                            ui.end_row();
+                        }
+                        ui.strong(t("network-monitor-started"));
+                        ui.label(format_started_at(record.started_at_millis));
+                        ui.end_row();
+                        if let Some(error) = &record.error {
+                            ui.strong(t("network-monitor-error"));
+                            ui.add(
+                                Label::new(
+                                    egui::RichText::new(error).color(ui.visuals().error_fg_color),
+                                )
+                                .selectable(true)
+                                .wrap(),
+                            );
+                            ui.end_row();
+                        }
+                    });
             });
             return;
         }
@@ -737,27 +796,28 @@ impl NetworkMonitorView {
             return;
         }
         let mut hex = self.hex.unwrap_or(preview.binary);
-        let copy = ui
-            .horizontal(|ui| {
-                if !headers {
-                    ui.selectable_value(&mut hex, false, t("monitor-text"));
-                    ui.selectable_value(&mut hex, true, "Hex");
-                    self.hex = Some(hex);
-                    let shown = format_bytes(Some(preview.body.len()));
-                    if preview.len > preview.body.len() {
-                        ui.weak(format!(
-                            "{} {} / {}",
-                            t("monitor-preview"),
-                            shown,
-                            format_bytes(Some(preview.len))
-                        ));
-                    } else {
-                        ui.weak(shown);
-                    }
+        let mut copy = false;
+        ui.horizontal(|ui| {
+            if !headers {
+                ui.selectable_value(&mut hex, false, t("monitor-text"));
+                ui.selectable_value(&mut hex, true, "Hex");
+                self.hex = Some(hex);
+                let shown = format_bytes(Some(preview.body.len()));
+                if preview.len > preview.body.len() {
+                    ui.weak(format!(
+                        "{} {} / {}",
+                        t("monitor-preview"),
+                        shown,
+                        format_bytes(Some(preview.len))
+                    ));
+                } else {
+                    ui.weak(shown);
                 }
-                ui.button(t("monitor-copy")).clicked()
-            })
-            .inner;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                copy = ui.button(t("monitor-copy")).clicked();
+            });
+        });
         if !headers && hex {
             let rows = preview.body.chunks(16);
             if copy {
@@ -810,7 +870,7 @@ impl NetworkMonitorView {
         record: &NetworkRequestRecord,
     ) -> bool {
         for (key, action) in [
-            ("rules-file", Action::File),
+            ("rules-file-action", Action::File),
             ("rules-rewrite", Action::Rewrite),
         ] {
             if ui.button(text(locale, key)).clicked() {
@@ -820,6 +880,23 @@ impl NetworkMonitorView {
             }
         }
         false
+    }
+
+    fn rule_actions_rtl(
+        &mut self,
+        locale: &LanguageIdentifier,
+        ui: &mut egui::Ui,
+        record: &NetworkRequestRecord,
+    ) {
+        for (key, action) in [
+            ("rules-rewrite", Action::Rewrite),
+            ("rules-file-action", Action::File),
+        ] {
+            if ui.button(text(locale, key)).clicked() {
+                self.editor.start(&record.url, &record.method, action);
+                self.page = Page::Rules;
+            }
+        }
     }
 }
 

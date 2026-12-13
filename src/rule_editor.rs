@@ -1,9 +1,46 @@
 use crate::farx;
 use crate::locale::text;
 use crate::resource_rules::{Action, Config, MatchMode, Method, Rule, RuleStore, group_reference};
-use egui::{Color32, TextEdit, Ui};
+use egui::{Color32, Key, Margin, RichText, TextEdit, Ui};
 use std::sync::mpsc::{self, Receiver};
 use unic_langid::LanguageIdentifier;
+
+fn primary_button<'a>(ui: &Ui, label: impl Into<String>) -> egui::Button<'a> {
+    let selection = ui.visuals().selection;
+    egui::Button::new(
+        RichText::new(label.into())
+            .color(selection.stroke.color)
+            .strong(),
+    )
+    .fill(selection.bg_fill)
+}
+
+fn danger_button<'a>(ui: &Ui, label: impl Into<String>) -> egui::Button<'a> {
+    egui::Button::new(RichText::new(label.into()).color(ui.visuals().error_fg_color))
+}
+
+fn left_cell(ui: &mut Ui, width: f32, height: f32, text_value: &str, hover: bool) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            let response = ui.add(egui::Label::new(text_value).truncate());
+            if hover {
+                response.on_hover_text(text_value);
+            }
+        },
+    );
+}
+
+fn row_frame(ui: &Ui, index: usize) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(if index % 2 == 1 {
+            ui.visuals().faint_bg_color
+        } else {
+            Color32::TRANSPARENT
+        })
+        .inner_margin(Margin::symmetric(4, 3))
+}
 
 enum Dialog {
     Import(farx::Import),
@@ -118,7 +155,7 @@ impl RuleEditor {
             let mut append = false;
             let mut replace = false;
             let mut cancel = false;
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 ui.strong(format!(
                     "{} {}   {} {}",
                     t("farx-ready"),
@@ -126,27 +163,42 @@ impl RuleEditor {
                     t("farx-skipped"),
                     import.skipped.len()
                 ));
-                ui.add_enabled_ui(!import.config.rules.is_empty(), |ui| {
-                    append = ui.button(t("farx-append")).clicked();
-                    replace = ui.button(t("farx-replace")).clicked();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    cancel = ui.button(t("rules-cancel")).clicked();
+                    ui.add_enabled_ui(!import.config.rules.is_empty(), |ui| {
+                        replace = ui.add(danger_button(ui, t("farx-replace"))).clicked();
+                        append = ui.add(primary_button(ui, t("farx-append"))).clicked();
+                    });
                 });
-                cancel = ui.button(t("rules-cancel")).clicked();
             });
-            ui.label(t("farx-review"));
+            ui.add_space(2.0);
+            ui.weak(t("farx-review"));
             ui.separator();
-            for message in &import.skipped {
-                ui.colored_label(ui.visuals().error_fg_color, message);
+            if !import.skipped.is_empty() {
+                egui::Frame::group(ui.style())
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        for message in &import.skipped {
+                            ui.colored_label(ui.visuals().error_fg_color, message);
+                        }
+                    });
+                ui.add_space(6.0);
             }
-            for rule in &import.config.rules {
-                ui.label(format!(
-                    "{}  {}  {}  {}  →  {}",
-                    if rule.enabled { "✓" } else { "–" },
-                    rule.method.label(),
-                    t(rule.mode.label()),
-                    rule.source,
-                    rule.target
-                ));
+            let row_h = ui.spacing().interact_size.y;
+            for (idx, rule) in import.config.rules.iter().enumerate() {
+                row_frame(ui, idx).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        left_cell(ui, 18.0, row_h, if rule.enabled { "✓" } else { "–" }, false);
+                        left_cell(ui, 38.0, row_h, rule.method.label(), false);
+                        left_cell(ui, 82.0, row_h, &t(rule.mode.label()), false);
+                        let col_w = ((ui.available_width() - 26.0) * 0.5).max(40.0);
+                        left_cell(ui, col_w, row_h, &rule.source, true);
+                        ui.weak("→");
+                        left_cell(ui, col_w, row_h, &rule.target, true);
+                    });
+                });
             }
+            cancel |= ui.input(|input| input.key_pressed(Key::Escape));
             if append {
                 config.rules.extend(import.config.rules.clone());
                 self.apply(config);
@@ -162,67 +214,107 @@ impl RuleEditor {
             let mut save = false;
             let mut cancel = false;
             let mut browse = false;
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 ui.strong(t(if index.is_some() {
                     "rules-edit"
                 } else {
-                    "rules-new"
+                    "rules-new-title"
                 }));
+                ui.add_space(6.0);
                 ui.checkbox(&mut rule.enabled, t("rules-enabled"));
-                ui.separator();
-                for method in [Method::Get, Method::Post, Method::Any] {
-                    ui.selectable_value(&mut rule.method, method, method.label());
-                }
-                ui.separator();
-                ui.checkbox(&mut rule.match_query, t("rules-query"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("×").on_hover_text(t("monitor-close")).clicked() {
+                        cancel = true;
+                    }
+                });
             });
             ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                for mode in [
-                    MatchMode::Auto,
-                    MatchMode::Exact,
-                    MatchMode::Contains,
-                    MatchMode::Wildcard,
-                    MatchMode::Regex,
-                ] {
-                    ui.selectable_value(&mut rule.mode, mode, t(mode.label()));
-                }
-            });
-            ui.add(
-                TextEdit::singleline(&mut rule.source)
-                    .hint_text(rule.mode.hint())
-                    .desired_width(f32::INFINITY),
-            );
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let previous = rule.action;
-                ui.selectable_value(&mut rule.action, Action::Rewrite, t("rules-rewrite"));
-                ui.selectable_value(&mut rule.action, Action::File, t("rules-file"));
-                if previous != rule.action {
-                    rule.target.clear();
-                    self.picker = None;
-                }
-                if rule.action == Action::File {
-                    browse = ui
-                        .add_enabled(self.picker.is_none(), egui::Button::new(t("rules-browse")))
-                        .clicked();
-                }
-            });
-            let hint = if rule.action == Action::Rewrite {
-                "https://example.com/2/$1"
-            } else {
-                r"D:\sync\seer2.61.com\$1"
-            };
-            ui.add(
-                TextEdit::singleline(&mut rule.target)
-                    .hint_text(hint)
-                    .desired_width(f32::INFINITY),
-            );
+            egui::Frame::group(ui.style())
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(t("rules-section-match"));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.checkbox(&mut rule.match_query, t("rules-query"));
+                            ui.separator();
+                            for method in [Method::Any, Method::Post, Method::Get] {
+                                ui.selectable_value(&mut rule.method, method, method.label());
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for mode in [
+                            MatchMode::Auto,
+                            MatchMode::Exact,
+                            MatchMode::Contains,
+                            MatchMode::Wildcard,
+                            MatchMode::Regex,
+                        ] {
+                            ui.selectable_value(&mut rule.mode, mode, t(mode.label()));
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.add(
+                        TextEdit::singleline(&mut rule.source)
+                            .hint_text(rule.mode.hint())
+                            .desired_width(f32::INFINITY),
+                    );
+                });
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                save = ui.button(t("rules-save")).clicked();
-                cancel = ui.button(t("rules-cancel")).clicked();
+            egui::Frame::group(ui.style())
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong(t("rules-section-action"));
+                        ui.separator();
+                        let previous = rule.action;
+                        ui.selectable_value(&mut rule.action, Action::Rewrite, t("rules-rewrite"));
+                        ui.selectable_value(&mut rule.action, Action::File, t("rules-file"));
+                        if previous != rule.action {
+                            rule.target.clear();
+                            self.picker = None;
+                        }
+                    });
+                    ui.add_space(6.0);
+                    let hint = if rule.action == Action::Rewrite {
+                        "https://example.com/2/$1"
+                    } else {
+                        r"D:\sync\seer2.61.com\$1"
+                    };
+                    if rule.action == Action::File {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            browse = ui
+                                .add_enabled(
+                                    self.picker.is_none(),
+                                    egui::Button::new(t("rules-browse")),
+                                )
+                                .clicked();
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        TextEdit::singleline(&mut rule.target)
+                                            .hint_text(hint)
+                                            .desired_width(ui.available_width()),
+                                    );
+                                },
+                            );
+                        });
+                    } else {
+                        ui.add(
+                            TextEdit::singleline(&mut rule.target)
+                                .hint_text(hint)
+                                .desired_width(f32::INFINITY),
+                        );
+                    }
+                });
+            ui.add_space(10.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                cancel |= ui.button(t("rules-cancel")).clicked();
+                save = ui.add(primary_button(ui, t("rules-save"))).clicked();
             });
+            cancel |= ui.input(|input| input.key_pressed(Key::Escape));
             if save {
                 if rule.enabled
                     && rule.action == Action::File
@@ -255,97 +347,131 @@ impl RuleEditor {
         let mut delete = None;
         let mut reorder = None;
         let count = config.rules.len();
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             changed = ui
                 .checkbox(&mut config.enabled, t("rules-master"))
                 .changed();
-            ui.separator();
-            ui.add_enabled_ui(self.picker.is_none(), |ui| {
-                if ui.button(t("rules-new")).clicked() {
-                    self.start("", "GET", Action::Rewrite);
-                }
-                if ui.button(t("farx-import")).clicked() {
-                    self.dialog(|| {
-                        Some(
-                            farx::load(
-                                &rfd::FileDialog::new()
-                                    .add_filter("Fiddler Classic", &["farx"])
-                                    .pick_file()?,
-                            )
-                            .map(Dialog::Import),
-                        )
-                    });
-                }
-                if ui
-                    .add_enabled(count > 0, egui::Button::new(t("farx-export")))
-                    .clicked()
-                {
-                    let data = config.clone();
-                    self.dialog(move || {
-                        let mut path = rfd::FileDialog::new()
-                            .add_filter("Fiddler Classic", &["farx"])
-                            .set_file_name("Seer2.farx")
-                            .save_file()?;
-                        if path.extension().is_none() {
-                            path.set_extension("farx");
-                        }
-                        Some(farx::save(&path, &data).map(|_| Dialog::Exported))
-                    });
-                }
-            });
+            if count > 0 {
+                ui.weak(format!("({count})"));
+            }
             if self.exported {
                 ui.weak(t("farx-done"));
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_enabled_ui(self.picker.is_none(), |ui| {
+                    if ui.add(primary_button(ui, t("rules-new"))).clicked() {
+                        self.start("", "GET", Action::Rewrite);
+                    }
+                    if ui
+                        .add_enabled(count > 0, egui::Button::new(t("farx-export")))
+                        .clicked()
+                    {
+                        let data = config.clone();
+                        self.dialog(move || {
+                            let mut path = rfd::FileDialog::new()
+                                .add_filter("Fiddler Classic", &["farx"])
+                                .set_file_name("Seer2.farx")
+                                .save_file()?;
+                            if path.extension().is_none() {
+                                path.set_extension("farx");
+                            }
+                            Some(farx::save(&path, &data).map(|_| Dialog::Exported))
+                        });
+                    }
+                    if ui.button(t("farx-import")).clicked() {
+                        self.dialog(|| {
+                            Some(
+                                farx::load(
+                                    &rfd::FileDialog::new()
+                                        .add_filter("Fiddler Classic", &["farx"])
+                                        .pick_file()?,
+                                )
+                                .map(Dialog::Import),
+                            )
+                        });
+                    }
+                });
+            });
         });
         ui.separator();
         if config.rules.is_empty() {
+            ui.add_space(6.0);
             ui.weak(t("rules-empty"));
             return;
         }
+        let row_h = ui.spacing().interact_size.y;
+        egui::Frame::NONE
+            .inner_margin(Margin::symmetric(4, 2))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(24.0);
+                    left_cell(ui, 40.0, row_h, &t("network-monitor-method"), false);
+                    left_cell(ui, 88.0, row_h, &t("rules-col-match"), false);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.weak(t("rules-col-actions"));
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.weak(format!(
+                                "{} → {}",
+                                t("rules-col-source"),
+                                t("rules-col-target")
+                            ));
+                        });
+                    });
+                });
+            });
+        ui.separator();
         for (i, rule) in config.rules.iter_mut().enumerate() {
             ui.push_id(i, |ui| {
-                ui.horizontal(|ui| {
-                    changed |= ui.checkbox(&mut rule.enabled, "").changed();
-                    ui.add_sized([42.0, 22.0], egui::Label::new(rule.method.label()));
-                    ui.add_sized(
-                        [80.0, 22.0],
-                        egui::Label::new(format!(
+                row_frame(ui, i).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        changed |= ui.checkbox(&mut rule.enabled, "").changed();
+                        left_cell(ui, 40.0, row_h, rule.method.label(), false);
+                        let mode_text = format!(
                             "{}{}",
                             t(rule.mode.label()),
                             if rule.match_query { " +?" } else { "" }
-                        ))
-                        .truncate(),
-                    );
-                    // Allocate the localized actions from the right first. Only the
-                    // two paths may shrink, regardless of button or font metrics.
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(t("rules-delete")).clicked() {
-                            delete = Some(i);
-                        }
-                        if ui.button(t("rules-edit")).clicked() {
-                            self.draft = Some((Some(i), rule.clone()));
-                            self.error = None;
-                        }
-                        if ui
-                            .add_enabled(i + 1 < count, egui::Button::new("↓"))
-                            .clicked()
-                        {
-                            reorder = Some((i, i + 1));
-                        }
-                        if ui.add_enabled(i > 0, egui::Button::new("↑")).clicked() {
-                            reorder = Some((i, i - 1));
-                        }
-                        ui.separator();
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.columns(2, |columns| {
-                                for (column, field) in
-                                    columns.iter_mut().zip([&rule.source, &rule.target])
-                                {
-                                    column
-                                        .add(egui::Label::new(field).truncate())
-                                        .on_hover_text(field);
-                                }
-                            });
+                        );
+                        left_cell(ui, 88.0, row_h, &mode_text, false);
+                        // Allocate the localized actions from the right first. Only the
+                        // two paths may shrink, regardless of button or font metrics.
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(danger_button(ui, t("rules-delete"))).clicked() {
+                                delete = Some(i);
+                            }
+                            if ui.button(t("rules-edit-action")).clicked() {
+                                self.draft = Some((Some(i), rule.clone()));
+                                self.error = None;
+                            }
+                            if ui
+                                .add_enabled(
+                                    i + 1 < count,
+                                    egui::Button::new("↓").min_size(egui::vec2(22.0, 0.0)),
+                                )
+                                .on_hover_text(t("rules-move-down"))
+                                .clicked()
+                            {
+                                reorder = Some((i, i + 1));
+                            }
+                            if ui
+                                .add_enabled(
+                                    i > 0,
+                                    egui::Button::new("↑").min_size(egui::vec2(22.0, 0.0)),
+                                )
+                                .on_hover_text(t("rules-move-up"))
+                                .clicked()
+                            {
+                                reorder = Some((i, i - 1));
+                            }
+                            ui.separator();
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    let col_w = ((ui.available_width() - 26.0) * 0.5).max(32.0);
+                                    left_cell(ui, col_w, row_h, &rule.source, true);
+                                    ui.weak("→");
+                                    left_cell(ui, col_w, row_h, &rule.target, true);
+                                },
+                            );
                         });
                     });
                 });
@@ -422,7 +548,7 @@ mod tests {
             for caption in [
                 "↑",
                 "↓",
-                text(&locale, "rules-edit").as_ref(),
+                text(&locale, "rules-edit-action").as_ref(),
                 text(&locale, "rules-delete").as_ref(),
             ] {
                 let rect = out
