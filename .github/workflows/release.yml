@@ -1,0 +1,227 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      ruffle_ref:
+        description: 'Ruffle branch, tag, or commit to build against'
+        required: false
+        default: 'master1'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check-version:
+    name: Check version change
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.version.outputs.should_release }}
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      ruffle_ref: ${{ steps.version.outputs.ruffle_ref }}
+    steps:
+      - name: Checkout seer2-next-client-rs
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect Cargo.toml version change
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          extract_version() {
+            awk '
+              /^\[package\]/ { in_pkg = 1; next }
+              /^\[/          { in_pkg = 0 }
+              in_pkg && /^version[[:space:]]*=/ {
+                if (match($0, /"[^"]+"/)) {
+                  print substr($0, RSTART + 1, RLENGTH - 2)
+                  exit
+                }
+              }
+            '
+          }
+
+          CURRENT_VERSION="$(extract_version < Cargo.toml)"
+          if [[ -z "${CURRENT_VERSION}" ]]; then
+            echo "::error::Failed to parse [package].version from Cargo.toml"
+            exit 1
+          fi
+
+          TAG="v${CURRENT_VERSION}"
+          RUFFLE_REF="${{ inputs.ruffle_ref || vars.RUFFLE_REF || 'master1' }}"
+          SHOULD_RELEASE="false"
+
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            SHOULD_RELEASE="true"
+            echo "Manual workflow_dispatch triggered for ${TAG}"
+          else
+            BEFORE="${{ github.event.before }}"
+            PREVIOUS_VERSION=""
+            if [[ -n "${BEFORE}" && "${BEFORE}" != "0000000000000000000000000000000000000000" ]]; then
+              PREVIOUS_VERSION="$(git show "${BEFORE}:Cargo.toml" 2>/dev/null | extract_version || true)"
+            fi
+
+            TAG_EXISTS="false"
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              TAG_EXISTS="true"
+            fi
+
+            echo "Previous version: ${PREVIOUS_VERSION:-<none>}"
+            echo "Current version:  ${CURRENT_VERSION}"
+            echo "Tag ${TAG} exists: ${TAG_EXISTS}"
+
+            if [[ "${CURRENT_VERSION}" != "${PREVIOUS_VERSION}" && "${TAG_EXISTS}" == "false" ]]; then
+              SHOULD_RELEASE="true"
+            fi
+          fi
+
+          {
+            echo "should_release=${SHOULD_RELEASE}"
+            echo "version=${CURRENT_VERSION}"
+            echo "tag=${TAG}"
+            echo "ruffle_ref=${RUFFLE_REF}"
+          } >> "${GITHUB_OUTPUT}"
+
+  build:
+    name: Build Windows (${{ matrix.label }})
+    needs: check-version
+    if: needs.check-version.outputs.should_release == 'true'
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: standard
+            label: Standard
+            cargo_features: ''
+            exe_name: seer2-next-client-rs.exe
+            archive_suffix: windows-x64
+          - variant: 120hz
+            label: 120Hz (demo120)
+            cargo_features: '--features demo120'
+            exe_name: seer2-next-client-rs-120hz.exe
+            archive_suffix: windows-x64-120hz
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout seer2-next-client-rs
+        uses: actions/checkout@v4
+        with:
+          path: seer2-next-client-rs
+          fetch-depth: 0
+
+      - name: Checkout Ruffle dependency (ukuq/ruffle)
+        shell: pwsh
+        env:
+          RUFFLE_REPO: ${{ vars.RUFFLE_REPOSITORY || 'ukuq/ruffle' }}
+          RUFFLE_REF: ${{ needs.check-version.outputs.ruffle_ref }}
+          RUFFLE_TOKEN: ${{ secrets.RUFFLE_REPO_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repoUrl = if ($env:RUFFLE_TOKEN) {
+            "https://x-access-token:$($env:RUFFLE_TOKEN)@github.com/$($env:RUFFLE_REPO).git"
+          } else {
+            "https://github.com/$($env:RUFFLE_REPO).git"
+          }
+          git init ruffle
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C ruffle remote add origin $repoUrl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C ruffle fetch --depth 1 origin $env:RUFFLE_REF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C ruffle checkout FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C ruffle log -1 --oneline
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: seer2-next-client-rs
+          key: ${{ matrix.variant }}
+
+      - name: Build release binary
+        shell: pwsh
+        working-directory: seer2-next-client-rs
+        run: |
+          $argsList = @('build', '--release')
+          if ('${{ matrix.cargo_features }}' -ne '') {
+            $argsList += '${{ matrix.cargo_features }}'.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)
+          }
+          Write-Host "Running: cargo $($argsList -join ' ')"
+          & cargo @argsList
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package release archive
+        shell: pwsh
+        run: |
+          $version = '${{ needs.check-version.outputs.version }}'
+          $archiveName = "seer2-next-client-rs-v$version-${{ matrix.archive_suffix }}.zip"
+          $stage = Join-Path $PWD "stage-${{ matrix.variant }}"
+          $dist = Join-Path $PWD "dist"
+
+          New-Item -ItemType Directory -Force -Path $stage, $dist | Out-Null
+          Copy-Item "seer2-next-client-rs/target/release/seer2-next-client-rs.exe" (Join-Path $stage "${{ matrix.exe_name }}") -Force
+          Copy-Item "seer2-next-client-rs/LICENSE.md" (Join-Path $stage "LICENSE.md") -Force
+
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath (Join-Path $dist $archiveName) -Force
+          Get-ChildItem $dist
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.variant }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [check-version, build]
+    if: needs.check-version.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        working-directory: dist
+        run: |
+          sha256sum *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.check-version.outputs.tag }}
+          name: ${{ needs.check-version.outputs.tag }}
+          generate_release_notes: true
+          body: |
+            ### 下载说明
+            - **普通版**：`seer2-next-client-rs-${{ needs.check-version.outputs.tag }}-windows-x64.zip`
+            - **120Hz 插值版 (`demo120`)**：`seer2-next-client-rs-${{ needs.check-version.outputs.tag }}-windows-x64-120hz.zip`
+            - **校验文件**：`SHA256SUMS.txt`
+          files: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
