@@ -11,11 +11,12 @@ mod seer2_virtual_http;
 use crate::locale::text;
 use crate::network_monitor::NetworkMonitorWindow;
 use crate::seer2_virtual_http::{
-    Seer2VirtualHttp, clear_seer2_file_cache, reset_seer2_version_manifest, seer2_cache_metrics,
+    SEER2_RELEASES_URL, Seer2VirtualHttp, clear_seer2_file_cache, reset_seer2_version_manifest,
+    seer2_cache_metrics,
 };
 use anyhow::Error;
 use clap::Parser;
-use egui::{Button, Key, Widget};
+use egui::{Align2, Button, Grid, Image, Key, RichText, Widget};
 use rfd::{MessageButtons, MessageDialog, MessageLevel};
 use ruffle_desktop::custom_event::RuffleEvent;
 use ruffle_desktop::diagnostics::ProcessMetrics;
@@ -36,6 +37,34 @@ use winit::window::WindowId;
 
 const SEER2_GAME_HOME_URL: &str = "http://seer2.client/seer2/Client.swf";
 const SEER2_PROXY_ROOT_PREF_KEY: &str = "seer2_proxy_root";
+const SEER2_SHOW_STATUS_OVERLAY_PREF_KEY: &str = "seer2_show_status_overlay";
+const SEER2_REPO_URL: &str = "https://github.com/arcadia-star/seer2-next-client-rs";
+const SEER2_ISSUES_URL: &str = "https://github.com/arcadia-star/seer2-next-client-rs/issues";
+const SEER2_PROJECT_HOME_URL: &str = "http://733702.xyz";
+
+const APP_WINDOW_TITLE: &str = if cfg!(feature = "demo120") {
+    concat!(
+        "阿卡迪亚:传说 by 改服项目组 v",
+        env!("CARGO_PKG_VERSION"),
+        " ",
+        env!("SEER2_PLATFORM"),
+        " [demo120]"
+    )
+} else {
+    concat!(
+        "阿卡迪亚:传说 by 改服项目组 v",
+        env!("CARGO_PKG_VERSION"),
+        " ",
+        env!("SEER2_PLATFORM")
+    )
+};
+
+pub(crate) fn load_app_icon() -> Option<winit::window::Icon> {
+    const ICON_PNG: &[u8] = include_bytes!("../assets/icon-256.png");
+    let image = image::load_from_memory(ICON_PNG).ok()?.into_rgba8();
+    let (width, height) = image.dimensions();
+    winit::window::Icon::from_rgba(image.into_raw(), width, height).ok()
+}
 
 #[cfg(feature = "tracy")]
 #[global_allocator]
@@ -134,9 +163,9 @@ fn rust_heap_stats() -> (u64, u64, u64) {
 
 #[derive(Parser, Debug)]
 #[clap(
-    name = "Seer2 Next Client",
+    name = "阿卡迪亚:传说 (Seer2 Next Client)",
     author,
-    version = ruffle_desktop::RUFFLE_VERSION,
+    version = env!("CARGO_PKG_VERSION"),
     subcommand_negates_reqs = true
 )]
 struct Seer2Opt {
@@ -170,6 +199,8 @@ struct Seer2Extension {
     cache_directory_override: Option<PathBuf>,
     active_virtual_http: Option<Seer2VirtualHttp>,
     network_monitor_window: Option<NetworkMonitorWindow>,
+    show_status_overlay: Option<bool>,
+    show_about_seer2: bool,
     confirm_clear_file_cache: bool,
     focus_clear_file_cache_no: bool,
 }
@@ -184,9 +215,20 @@ impl Seer2Extension {
             cache_directory_override: opt.seer2_cache_directory.clone(),
             active_virtual_http: None,
             network_monitor_window: None,
+            show_status_overlay: None,
+            show_about_seer2: false,
             confirm_clear_file_cache: false,
             focus_clear_file_cache_no: false,
         }
+    }
+
+    fn status_overlay_enabled(&mut self, preferences: &GlobalPreferences) -> bool {
+        *self.show_status_overlay.get_or_insert_with(|| {
+            preferences
+                .custom_string(SEER2_SHOW_STATUS_OVERLAY_PREF_KEY)
+                .as_deref()
+                != Some("false")
+        })
     }
 
     fn rules(&mut self, preferences: &GlobalPreferences) -> resource_rules::RuleStore {
@@ -286,6 +328,95 @@ impl Seer2Extension {
         }
     }
 
+    fn show_about_seer2_dialog(&mut self, locale: &LanguageIdentifier, egui_ctx: &egui::Context) {
+        if !self.show_about_seer2 {
+            return;
+        }
+        let mut keep_open = true;
+        egui::Window::new(text(locale, "about-seer2-title"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut keep_open)
+            .show(egui_ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add(
+                        Image::new(egui::include_image!("../assets/icon-256.png"))
+                            .fit_to_exact_size(egui::vec2(72.0, 72.0)),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(text(locale, "about-seer2-name"))
+                            .size(18.0)
+                            .strong(),
+                    );
+                    ui.weak(text(locale, "about-seer2-subtitle"));
+                    ui.add_space(10.0);
+
+                    Grid::new("about_seer2_info")
+                        .striped(true)
+                        .spacing([14.0, 5.0])
+                        .show(ui, |ui| {
+                            ui.label(text(locale, "about-seer2-version"));
+                            let version_text = if cfg!(feature = "demo120") {
+                                format!("v{} [demo120]", env!("CARGO_PKG_VERSION"))
+                            } else {
+                                format!("v{}", env!("CARGO_PKG_VERSION"))
+                            };
+                            ui.label(version_text);
+                            ui.end_row();
+
+                            ui.label(text(locale, "about-seer2-platform"));
+                            ui.label(env!("SEER2_PLATFORM"));
+                            ui.end_row();
+
+                            ui.label(text(locale, "about-seer2-engine"));
+                            ui.label(format!("Ruffle {}", ruffle_desktop::RUFFLE_VERSION));
+                            ui.end_row();
+
+                            let git_sha = env!("SEER2_GIT_SHA");
+                            if !git_sha.is_empty() {
+                                ui.label(text(locale, "about-seer2-commit"));
+                                ui.hyperlink_to(
+                                    git_sha,
+                                    format!("{SEER2_REPO_URL}/commit/{git_sha}"),
+                                );
+                                ui.end_row();
+                            }
+
+                            ui.label(text(locale, "about-seer2-features"));
+                            ui.label(text(locale, "about-seer2-features-list"));
+                            ui.end_row();
+
+                            ui.label(text(locale, "about-seer2-repo"));
+                            ui.hyperlink_to(SEER2_REPO_URL, SEER2_REPO_URL);
+                            ui.end_row();
+                        });
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.hyperlink_to(text(locale, "about-seer2-visit-github"), SEER2_REPO_URL);
+                        ui.separator();
+                        ui.hyperlink_to(
+                            text(locale, "about-seer2-visit-releases"),
+                            SEER2_RELEASES_URL,
+                        );
+                        ui.separator();
+                        ui.hyperlink_to(text(locale, "about-seer2-visit-issues"), SEER2_ISSUES_URL);
+                        ui.separator();
+                        ui.hyperlink_to(
+                            text(locale, "about-seer2-visit-home"),
+                            SEER2_PROJECT_HOME_URL,
+                        );
+                        ui.shrink_width_to_current();
+                    });
+                });
+            });
+        if !keep_open || egui_ctx.input(|input| input.key_pressed(Key::Escape)) {
+            self.show_about_seer2 = false;
+        }
+    }
+
     fn show_clear_file_cache_confirmation(
         &mut self,
         ctx: &ExtensionMenuContext<'_>,
@@ -367,14 +498,23 @@ impl Seer2Extension {
 impl DesktopExtension for Seer2Extension {
     fn branding(&self) -> AppBranding {
         AppBranding {
-            app_name: if cfg!(feature = "demo120") {
-                "Seer2 Next Client [demo120]"
-            } else {
-                "Seer2 Next Client"
-            },
+            app_name: APP_WINDOW_TITLE,
             dir_name: "seer2-next-client-rs",
             default_log_filter: "warn,ruffle=info,seer2_next_client_rs=info,avm_trace=info",
         }
+    }
+
+    fn window_icon(&self) -> Option<winit::window::Icon> {
+        load_app_icon()
+    }
+
+    fn window_title(
+        &self,
+        movie_url: &Url,
+        _content_name: &str,
+        _custom_title: Option<&str>,
+    ) -> Option<String> {
+        is_seer2_client_url(movie_url).then(|| APP_WINDOW_TITLE.to_string())
     }
 
     fn extra_process_metrics(&self) -> Option<String> {
@@ -393,6 +533,7 @@ impl DesktopExtension for Seer2Extension {
         opt: &LaunchOptions,
         preferences: &GlobalPreferences,
     ) -> NavigatorHookResult {
+        self.status_overlay_enabled(preferences);
         self.active_virtual_http = None;
         let is_seer2_host = is_seer2_client_url(movie_url);
         if movie_url.scheme() == "http" && (self.virtual_http_enabled || is_seer2_host) {
@@ -459,6 +600,25 @@ impl DesktopExtension for Seer2Extension {
         ui.separator();
     }
 
+    fn view_menu_items(&mut self, ctx: &ExtensionMenuContext<'_>, ui: &mut egui::Ui) {
+        ui.separator();
+        let mut enabled = self.status_overlay_enabled(ctx.preferences);
+        if ui
+            .checkbox(&mut enabled, text(ctx.locale, "view-menu-status-overlay"))
+            .changed()
+        {
+            self.show_status_overlay = Some(enabled);
+            if let Err(error) = ctx.preferences.write_preferences(|writer| {
+                writer.set_custom_string(
+                    SEER2_SHOW_STATUS_OVERLAY_PREF_KEY,
+                    Some(if enabled { "true" } else { "false" }.to_string()),
+                );
+            }) {
+                tracing::warn!("Unable to persist status overlay preference: {error:#}");
+            }
+        }
+    }
+
     fn debug_menu_items(&mut self, ctx: &ExtensionMenuContext<'_>, ui: &mut egui::Ui) {
         ui.separator();
         if Button::new(text(ctx.locale, "debug-menu-network-monitor"))
@@ -469,6 +629,16 @@ impl DesktopExtension for Seer2Extension {
             let _ = ctx.event_loop.send_event(RuffleEvent::Extension(Box::new(
                 Seer2Event::OpenNetworkMonitor,
             )));
+        }
+    }
+
+    fn help_menu_items(&mut self, ctx: &ExtensionMenuContext<'_>, ui: &mut egui::Ui) {
+        if ui
+            .button(text(ctx.locale, "help-menu-about-seer2"))
+            .clicked()
+        {
+            self.show_about_seer2 = true;
+            ui.close();
         }
     }
 
@@ -483,6 +653,7 @@ impl DesktopExtension for Seer2Extension {
     }
 
     fn show_extra_overlays(&mut self, ctx: &ExtensionMenuContext<'_>, egui_ctx: &egui::Context) {
+        self.show_about_seer2_dialog(ctx.locale, egui_ctx);
         if ctx.player_active && self.is_seer2_game(ctx.currently_opened) {
             self.show_clear_file_cache_confirmation(ctx, egui_ctx);
         }
@@ -492,7 +663,7 @@ impl DesktopExtension for Seer2Extension {
         &self,
         content: Option<&(ContentDescriptor, LaunchOptions)>,
     ) -> bool {
-        self.is_seer2_game(content)
+        self.show_status_overlay.unwrap_or(true) && self.is_seer2_game(content)
     }
 
     fn metrics_overlay_text(

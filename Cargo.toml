@@ -1,6 +1,6 @@
 [package]
 name = "seer2-next-client-rs"
-version = "0.1.0"
+version = "1.1.4"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -23,6 +23,7 @@ egui-winit = "0.38.0"
 fluent-templates = "0.15.1"
 fontdb = "0.24"
 httpdate = "1.0.3"
+image = { version = "0.25", default-features = false, features = ["png"] }
 md5 = "0.8.0"
 mimalloc = "0.1"
 reqwest = { version = "0.13.5", default-features = false }
@@ -40,6 +41,7 @@ unic-langid = "0.9.6"
 url = "2.5.9"
 urlencoding = "2.1.3"
 walkdir = "2.5.0"
+webbrowser = "1.2.4"
 wgpu = "30.0.2"
 winit = "0.30.13"
 
@@ -48,9 +50,9 @@ winresource = "0.1"
 
 [package.metadata.winresource]
 # https://learn.microsoft.com/en-us/windows/win32/menurc/stringfileinfo-block
-ProductName = "Seer2 Next Client"
-FileDescription = "Seer2 Next Client powered by Ruffle"
-LegalCopyright = "Copyright © 2018 Ruffle LLC and Ruffle contributors"
+ProductName = "阿卡迪亚:传说"
+FileDescription = "阿卡迪亚:传说 by 改服项目组 (Ruffle)"
+LegalCopyright = "Copyright © Arcadia Star / Ruffle contributors"
 # InternalName should be the same as the module name
 InternalName = "seer2-next-client-rs"
 OriginalFilename = "seer2-next-client-rs.exe"

@@ -17,13 +17,16 @@ use std::fs::{self, FileTimes, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::{Host, Url};
 
 const SEER2_PATH: &str = "/seer2";
 const BLOOM_PATH: &str = "/config/bloom-path.data";
+const VERSION_CONTROL_PREFIX: &str = "/version/seer2-next-client/v";
+pub const SEER2_RELEASES_URL: &str =
+    "https://github.com/arcadia-star/seer2-next-client-rs/releases";
 const MAGIC_PATH: &str = "/seer2-next-client-hello";
 const FLASH_POLICY_PATH: &str = "/crossdomain.xml";
 const ROOT_DNS: &str = "next-client-root.733702.xyz";
@@ -1005,7 +1008,8 @@ impl Seer2VirtualHttp {
         let runtime = if let Some(ip) = system_ip {
             match fetch_bloom_runtime(client, ip).await {
                 Ok(runtime) => runtime,
-                Err(err) => {
+                Err(RuntimeLoadError::VersionDisabled(err)) => return Err(err),
+                Err(RuntimeLoadError::Network(err)) => {
                     tracing::warn!(
                         "Seer2 version manifest fetch via system DNS IP {ip} failed ({err}); retrying via DoH"
                     );
@@ -1014,7 +1018,9 @@ impl Seer2VirtualHttp {
                             tracing::info!(
                                 "Resolved {ROOT_DNS} via DoH to {doh_ip} (system DNS gave {ip})"
                             );
-                            fetch_bloom_runtime(client, doh_ip).await?
+                            fetch_bloom_runtime(client, doh_ip)
+                                .await
+                                .map_err(RuntimeLoadError::into_message)?
                         }
                         Ok(_) => return Err(err),
                         Err(doh_err) => {
@@ -1032,7 +1038,9 @@ impl Seer2VirtualHttp {
                 }
             })?;
             tracing::info!("Resolved {ROOT_DNS} via DoH to {doh_ip}");
-            fetch_bloom_runtime(client, doh_ip).await?
+            fetch_bloom_runtime(client, doh_ip)
+                .await
+                .map_err(RuntimeLoadError::into_message)?
         };
 
         let mut state = self
@@ -1328,31 +1336,85 @@ fn is_fake_or_unusable_root_ip(ip: IpAddr) -> bool {
     }
 }
 
-async fn fetch_bloom_runtime(client: &reqwest::Client, root_ip: IpAddr) -> Result<Runtime, String> {
-    let root_url = version_root_url(root_ip).map_err(|error| error.to_string())?;
+enum RuntimeLoadError {
+    Network(String),
+    VersionDisabled(String),
+}
+
+impl RuntimeLoadError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Network(err) | Self::VersionDisabled(err) => err,
+        }
+    }
+}
+
+fn version_control_key(version: &str) -> String {
+    format!("{VERSION_CONTROL_PREFIX}{version}")
+}
+
+fn is_client_version_allowed(bloom: &BloomFilter, version: &str) -> bool {
+    bloom.contains(&version_control_key(version))
+}
+
+fn notify_version_disabled(version: &str) {
+    static NOTIFIED: AtomicBool = AtomicBool::new(false);
+    if NOTIFIED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let version = version.to_string();
+    std::thread::spawn(move || {
+        let _ = webbrowser::open(SEER2_RELEASES_URL);
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("初始化失败")
+            .set_description(format!(
+                "当前版本 v{version} 已被禁用，建议前往发布页下载最新版本。\n\n{SEER2_RELEASES_URL}"
+            ))
+            .set_buttons(rfd::MessageButtons::Ok)
+            .show();
+        std::process::exit(1);
+    });
+}
+
+async fn fetch_bloom_runtime(
+    client: &reqwest::Client,
+    root_ip: IpAddr,
+) -> Result<Runtime, RuntimeLoadError> {
+    let root_url =
+        version_root_url(root_ip).map_err(|error| RuntimeLoadError::Network(error.to_string()))?;
     let bloom_url = root_url
         .join(BLOOM_PATH.trim_start_matches('/'))
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| RuntimeLoadError::Network(error.to_string()))?;
 
     let bloom_response = client
         .get(bloom_url.clone())
         .send()
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| RuntimeLoadError::Network(error.to_string()))?;
     if !bloom_response.status().is_success() {
-        return Err(format!(
+        return Err(RuntimeLoadError::Network(format!(
             "Version manifest request {bloom_url} returned {}",
             bloom_response.status()
-        ));
+        )));
     }
     let bloom_text = bloom_response
         .text()
         .await
-        .map_err(|error| error.to_string())?;
-    Ok(Runtime {
-        root_url,
-        bloom: BloomFilter::parse(&bloom_text)?,
-    })
+        .map_err(|error| RuntimeLoadError::Network(error.to_string()))?;
+    let bloom = BloomFilter::parse(&bloom_text).map_err(RuntimeLoadError::Network)?;
+    let version = env!("CARGO_PKG_VERSION");
+    if !is_client_version_allowed(&bloom, version) {
+        tracing::error!(
+            "Client version v{version} is disabled by the Bloom version manifest ({})",
+            version_control_key(version)
+        );
+        notify_version_disabled(version);
+        return Err(RuntimeLoadError::VersionDisabled(format!(
+            "当前版本 v{version} 已被禁用，建议下载最新版本"
+        )));
+    }
+    Ok(Runtime { root_url, bloom })
 }
 
 async fn resolve_root_ip_via_doh(client: &reqwest::Client) -> Result<IpAddr, String> {
@@ -2125,6 +2187,12 @@ mod tests {
         let empty = BloomFilter::parse("v1\n2\nAA==").expect("empty bloom filter");
         assert!(full.contains("/Client.swf"));
         assert!(!empty.contains("/Client.swf"));
+        assert_eq!(
+            version_control_key("1.1.4"),
+            "/version/seer2-next-client/v1.1.4"
+        );
+        assert!(is_client_version_allowed(&full, "1.1.4"));
+        assert!(!is_client_version_allowed(&empty, "1.1.4"));
     }
 
     #[test]

@@ -4873,7 +4873,7 @@ dependencies = [
 
 [[package]]
 name = "seer2-next-client-rs"
-version = "0.1.0"
+version = "1.1.4"
 dependencies = [
  "aes",
  "anyhow",
@@ -4888,6 +4888,7 @@ dependencies = [
  "fluent-templates",
  "fontdb",
  "httpdate",
+ "image",
  "md5",
  "mimalloc",
  "regex",
@@ -4909,6 +4910,7 @@ dependencies = [
  "url",
  "urlencoding",
  "walkdir",
+ "webbrowser",
  "wgpu",
  "winit",
  "winresource",

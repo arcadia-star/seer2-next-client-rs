@@ -49,6 +49,7 @@ impl NetworkMonitorWindow {
                 .create_window(
                     WindowAttributes::default()
                         .with_title(text(&locale, "network-monitor-title"))
+                        .with_window_icon(crate::load_app_icon())
                         .with_inner_size(LogicalSize::new(1_050, 560))
                         .with_min_inner_size(LogicalSize::new(620, 320)),
                 )
