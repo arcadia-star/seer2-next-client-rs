@@ -1,8 +1,11 @@
 #![deny(clippy::unwrap_used)]
 #![windows_subsystem = "windows"]
 
+mod farx;
 mod locale;
 mod network_monitor;
+mod resource_rules;
+mod rule_editor;
 mod seer2_virtual_http;
 
 use crate::locale::text;
@@ -160,6 +163,7 @@ enum Seer2Event {
 }
 
 struct Seer2Extension {
+    rules: Option<resource_rules::RuleStore>,
     virtual_http_enabled: bool,
     cli_proxy_root: Option<PathBuf>,
     proxy_root_override: Option<Option<PathBuf>>,
@@ -173,6 +177,7 @@ struct Seer2Extension {
 impl Seer2Extension {
     fn new(opt: &Seer2Opt) -> Self {
         Self {
+            rules: None,
             virtual_http_enabled: opt.seer2_virtual_http,
             cli_proxy_root: opt.seer2_proxy_root.clone(),
             proxy_root_override: None,
@@ -182,6 +187,14 @@ impl Seer2Extension {
             confirm_clear_file_cache: false,
             focus_clear_file_cache_no: false,
         }
+    }
+
+    fn rules(&mut self, preferences: &GlobalPreferences) -> resource_rules::RuleStore {
+        self.rules
+            .get_or_insert_with(|| {
+                resource_rules::RuleStore::open(preferences.cli.config.join("resource-rules.json"))
+            })
+            .clone()
     }
 
     fn effective_proxy_root(&self, preferences: &GlobalPreferences) -> Option<PathBuf> {
@@ -389,7 +402,8 @@ impl DesktopExtension for Seer2Extension {
                 .unwrap_or_else(|| opt.cache_directory.join("seer2"));
             let proxy_root = self.effective_proxy_root(preferences);
             match Seer2VirtualHttp::new(movie_url, cache_directory.clone(), proxy_root) {
-                Ok(interceptor) => {
+                Ok(mut interceptor) => {
+                    interceptor.set_rules(self.rules(preferences));
                     tracing::info!(
                         "Seer2 virtual HTTP enabled for {movie_url}; cache: {}",
                         cache_directory.display()
@@ -405,7 +419,20 @@ impl DesktopExtension for Seer2Extension {
                 }
             }
         }
-        NavigatorHookResult::default()
+        let cache = self
+            .cache_directory_override
+            .clone()
+            .unwrap_or_else(|| opt.cache_directory.join("seer2"));
+        match Seer2VirtualHttp::rules_only(movie_url, cache, self.rules(preferences)) {
+            Ok(server) => NavigatorHookResult {
+                request_interceptor: Some(Rc::new(server)),
+                auto_allow_sockets: false,
+            },
+            Err(err) => {
+                tracing::warn!("Failed to install resource rules: {err}");
+                NavigatorHookResult::default()
+            }
+        }
     }
 
     fn on_movie_closed(&mut self) {
@@ -439,11 +466,9 @@ impl DesktopExtension for Seer2Extension {
             .clicked()
         {
             ui.close();
-            let _ = ctx
-                .event_loop
-                .send_event(RuffleEvent::Extension(Box::new(
-                    Seer2Event::OpenNetworkMonitor,
-                )));
+            let _ = ctx.event_loop.send_event(RuffleEvent::Extension(Box::new(
+                Seer2Event::OpenNetworkMonitor,
+            )));
         }
     }
 
@@ -523,6 +548,7 @@ impl DesktopExtension for Seer2Extension {
                         ctx.font_database,
                         ctx.preferences.language(),
                         ctx.preferences.theme_preference(),
+                        self.rules(ctx.preferences),
                     ) {
                         Ok(window) => self.network_monitor_window = Some(window),
                         Err(error) => {
@@ -534,7 +560,8 @@ impl DesktopExtension for Seer2Extension {
             Seer2Event::BrowseSeer2ProxyRoot => {
                 let event_loop = ctx.event_loop_proxy.clone();
                 let picker = ctx.file_picker.clone();
-                let title = text(&ctx.preferences.language(), "seer2-proxy-picker-title").into_owned();
+                let title =
+                    text(&ctx.preferences.language(), "seer2-proxy-picker-title").into_owned();
                 tokio::spawn(async move {
                     if let Some(directory) = picker.pick_directory_with_title(&title).await {
                         let _ = event_loop.send_event(RuffleEvent::Extension(Box::new(

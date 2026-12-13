@@ -1,4 +1,4 @@
-use ruffle_frontend_utils::backends::navigator::{InterceptedResponse, RequestInterceptor, spawn_tokio};
+use crate::resource_rules::{Method, Rule, RuleStore, Target, read_file};
 use aes::Aes192;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -6,6 +6,9 @@ use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pk
 use reqwest::header::{ACCEPT, IF_MODIFIED_SINCE, LAST_MODIFIED};
 use ruffle_core::backend::navigator::{ErrorResponse, NavigationMethod, OwnedFuture, Request};
 use ruffle_core::loader::Error;
+use ruffle_frontend_utils::backends::navigator::{
+    InterceptedResponse, RequestInterceptor, spawn_tokio,
+};
 use scrypt::{Params as ScryptParams, scrypt};
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -50,6 +53,8 @@ pub enum NetworkRequestSource {
     Pending,
     Internal,
     Override,
+    FileRule,
+    Rewrite,
     Cache,
     VersionedUpstream,
     LegacyUpstream,
@@ -62,6 +67,8 @@ impl NetworkRequestSource {
             Self::Pending => "Pending",
             Self::Internal => "Internal",
             Self::Override => "Override",
+            Self::FileRule => "FileRule",
+            Self::Rewrite => "Rewrite",
             Self::Cache => "Cache",
             Self::VersionedUpstream => "Versioned",
             Self::LegacyUpstream => "Legacy",
@@ -79,6 +86,8 @@ pub struct NetworkRequestRecord {
     pub url: String,
     pub status: Option<u16>,
     pub source: NetworkRequestSource,
+    pub request: Option<Arc<HttpPreview>>,
+    pub response: Option<Arc<HttpPreview>>,
     pub response_bytes: Option<usize>,
     pub upstream_url: Option<String>,
     pub error: Option<String>,
@@ -219,10 +228,129 @@ pub fn clear_seer2_file_cache(directory: &Path) -> io::Result<Seer2FileCacheClea
     Ok(result)
 }
 
+const PREVIEW_BUDGET: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Debug, Default)]
+pub struct HttpPreview {
+    pub headers: String,
+    pub body: Vec<u8>,
+    pub len: usize,
+    pub binary: bool,
+}
+
+impl HttpPreview {
+    fn capture(headers: String, body: &[u8]) -> Self {
+        let binary = body
+            .iter()
+            .take(512)
+            .any(|&b| b < 9 || (14..32).contains(&b))
+            || matches!(body.get(..3), Some(b"FWS" | b"CWS" | b"ZWS"));
+        let limit = if binary { 4096 } else { 65536 };
+        Self {
+            headers,
+            body: body[..body.len().min(limit)].to_vec(),
+            len: body.len(),
+            binary,
+        }
+    }
+
+    fn request(headers: &[(String, String)], body: Option<&(Vec<u8>, String)>) -> Self {
+        let mut lines = headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect::<Vec<_>>();
+        if let Some((_, mime)) = body
+            && !lines
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        {
+            lines.push(("Content-Type", mime));
+        }
+        Self::capture(
+            header_text(lines),
+            body.map_or(&[], |(data, _)| data.as_slice()),
+        )
+    }
+
+    fn size(&self) -> usize {
+        self.headers.len() + self.body.len()
+    }
+}
+
+fn header_text<'a>(headers: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+    let mut lines = String::new();
+    for (name, value) in headers {
+        let key = name.to_ascii_lowercase();
+        let value = if [
+            "authorization",
+            "cookie",
+            "token",
+            "api-key",
+            "apikey",
+            "secret",
+            "password",
+        ]
+        .iter()
+        .any(|name| key.contains(name))
+        {
+            "[redacted]"
+        } else {
+            value
+        };
+        if lines.len() + name.len() + value.len() > 16384 {
+            lines.push('…');
+            break;
+        }
+        lines.push_str(name);
+        lines.push_str(": ");
+        lines.push_str(value);
+        lines.push('\n');
+    }
+    lines
+}
+
+fn response_headers(response: &reqwest::Response) -> String {
+    header_text(
+        response
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.to_str().unwrap_or("[binary]"))),
+    )
+}
+
+impl NetworkRequestRecord {
+    fn preview_size(&self) -> usize {
+        self.request.as_ref().map_or(0, |p| p.size())
+            + self.response.as_ref().map_or(0, |p| p.size())
+    }
+}
+
+impl NetworkMonitorState {
+    // Drop old payloads before the list entries. Keep URLs and timings searchable.
+    fn trim_previews(&mut self) {
+        if self.preview_bytes <= PREVIEW_BUDGET {
+            return;
+        }
+        for entry in &mut self.records {
+            let size = entry.preview_size();
+            if size > 0 {
+                self.preview_bytes = self.preview_bytes.saturating_sub(size);
+                let record = Arc::make_mut(entry);
+                record.request = None;
+                record.response = None;
+                if self.preview_bytes <= PREVIEW_BUDGET {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct NetworkMonitorState {
     next_id: u64,
-    records: VecDeque<NetworkRequestRecord>,
+    records: VecDeque<Arc<NetworkRequestRecord>>,
+    preview_bytes: usize,
 }
 
 #[derive(Default)]
@@ -231,16 +359,21 @@ pub struct NetworkMonitor {
 }
 
 impl NetworkMonitor {
-    fn begin(&self, method: String, url: String) -> u64 {
+    fn begin(&self, method: String, url: String, request: HttpPreview) -> u64 {
         let Ok(mut state) = self.state.lock() else {
             return 0;
         };
         let id = state.next_id;
         state.next_id = state.next_id.wrapping_add(1);
-        if state.records.len() == MAX_NETWORK_RECORDS {
-            state.records.pop_front();
+        if state.records.len() == MAX_NETWORK_RECORDS
+            && let Some(old) = state.records.pop_front()
+        {
+            state.preview_bytes = state.preview_bytes.saturating_sub(old.preview_size());
         }
-        state.records.push_back(NetworkRequestRecord {
+        state.preview_bytes += request.size();
+        state.records.push_back(Arc::new(NetworkRequestRecord {
+            request: Some(Arc::new(request)),
+            response: None,
             id,
             started_at_millis: system_time_millis(SystemTime::now()),
             duration_millis: None,
@@ -251,35 +384,44 @@ impl NetworkMonitor {
             response_bytes: None,
             upstream_url: None,
             error: None,
-        });
+        }));
+        state.trim_previews();
         id
     }
 
-    #[expect(clippy::too_many_arguments)]
-    fn finish(
-        &self,
-        id: u64,
-        duration_millis: u128,
-        status: Option<u16>,
-        source: NetworkRequestSource,
-        response_bytes: Option<usize>,
-        upstream_url: Option<String>,
-        error: Option<String>,
-    ) {
+    fn finish(&self, id: u64, duration_millis: u128, result: Result<&Seer2Response, &String>) {
+        let preview = result.ok().map(|res| {
+            Arc::new(HttpPreview::capture(
+                res.headers.clone(),
+                &res.response.body,
+            ))
+        });
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        if let Some(record) = state.records.iter_mut().find(|record| record.id == id) {
-            record.duration_millis = Some(duration_millis);
-            record.status = status;
-            record.source = source;
-            record.response_bytes = response_bytes;
-            record.upstream_url = upstream_url;
-            record.error = error;
+        let Some(entry) = state.records.iter_mut().rev().find(|entry| entry.id == id) else {
+            return;
+        };
+        let record = Arc::make_mut(entry);
+        record.duration_millis = Some(duration_millis);
+        match result {
+            Ok(res) => {
+                record.status = Some(res.response.status);
+                record.source = res.source;
+                record.response_bytes = Some(res.response.body.len());
+                record.upstream_url.clone_from(&res.upstream_url);
+                record.response = preview;
+                state.preview_bytes += record.response.as_ref().map_or(0, |p| p.size());
+                state.trim_previews();
+            }
+            Err(err) => {
+                record.source = NetworkRequestSource::Error;
+                record.error = Some(err.clone());
+            }
         }
     }
 
-    pub fn snapshot(&self) -> Vec<NetworkRequestRecord> {
+    pub fn snapshot(&self) -> Vec<Arc<NetworkRequestRecord>> {
         self.state
             .lock()
             .map(|state| state.records.iter().cloned().collect())
@@ -289,6 +431,7 @@ impl NetworkMonitor {
     pub fn clear(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.records.clear();
+            state.preview_bytes = 0;
         }
     }
 }
@@ -299,6 +442,7 @@ pub fn seer2_network_monitor() -> &'static NetworkMonitor {
 }
 
 struct Seer2Response {
+    headers: String,
     response: InterceptedResponse,
     source: NetworkRequestSource,
     upstream_url: Option<String>,
@@ -311,6 +455,9 @@ struct Seer2Response {
 /// server. No TCP listener is created.
 #[derive(Clone)]
 pub struct Seer2VirtualHttp {
+    virtual_host: bool,
+    rules: Option<RuleStore>,
+    rewrite_client: Arc<OnceLock<reqwest::Client>>,
     local_login_server: bool,
     proxy_root: Arc<Mutex<Option<PathBuf>>>,
     cache_directory: PathBuf,
@@ -350,9 +497,31 @@ impl Seer2VirtualHttp {
             );
         }
 
+        Self::create(initial_url, cache_directory, proxy_root, true)
+    }
+
+    pub fn rules_only(
+        initial_url: &Url,
+        cache_directory: PathBuf,
+        rules: RuleStore,
+    ) -> Result<Self, String> {
+        let mut server = Self::create(initial_url, cache_directory, None, false)?;
+        server.set_rules(rules);
+        Ok(server)
+    }
+
+    fn create(
+        initial_url: &Url,
+        cache_directory: PathBuf,
+        proxy_root: Option<PathBuf>,
+        virtual_host: bool,
+    ) -> Result<Self, String> {
         seer2_network_monitor().clear();
 
         Ok(Self {
+            virtual_host,
+            rules: None,
+            rewrite_client: Arc::new(OnceLock::new()),
             // Keep this flag for the movie session: configuration requests do
             // not necessarily carry the query parameters from the initial SWF.
             local_login_server: initial_url
@@ -371,8 +540,12 @@ impl Seer2VirtualHttp {
         })
     }
 
+    pub fn set_rules(&mut self, rules: RuleStore) {
+        self.rules = Some(rules);
+    }
+
     fn handles(&self, url: &Url) -> bool {
-        url.scheme() == "http" && is_virtual_host(url)
+        self.virtual_host && url.scheme() == "http" && is_virtual_host(url)
     }
 
     /// Update the override directory for future requests without restarting the movie.
@@ -383,59 +556,91 @@ impl Seer2VirtualHttp {
             .expect("Seer2 proxy root lock poisoned") = proxy_root;
     }
 
+    fn matching_rule(&self, url: &Url, method: NavigationMethod) -> Option<Rule> {
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        let method = match method {
+            NavigationMethod::Get => Method::Get,
+            NavigationMethod::Post => Method::Post,
+        };
+        self.rules.as_ref()?.find(url, method)
+    }
+
+    #[cfg(test)]
     async fn handle(
+        &self,
+        url: Url,
+        method: NavigationMethod,
+        body: Option<(Vec<u8>, String)>,
+        headers: Vec<(String, String)>,
+        client: Option<reqwest::Client>,
+    ) -> Result<Seer2Response, String> {
+        let rule = self.matching_rule(&url, method);
+        self.dispatch(url, method, body, headers, client, rule)
+            .await
+    }
+
+    async fn dispatch(
         &self,
         url: Url,
         method: NavigationMethod,
         request_body: Option<(Vec<u8>, String)>,
         request_headers: Vec<(String, String)>,
         client: Option<reqwest::Client>,
+        selected: Option<Rule>,
     ) -> Result<Seer2Response, String> {
         let original_url = url.to_string();
         let url_path = url.path().to_string();
         tracing::debug!("Seer2 virtual HTTP {method} {original_url}");
 
-        if self.local_login_server
-            && method == NavigationMethod::Get
-            && matches!(
-                url_path.as_str(),
-                "/seer2/config/ip/cncsr2login.61.com"
-                    | "/seer2/config/ip/sr2login.61.com"
-                    | "/seer2/config/ip/ctsr2login.61.com"
-            )
+        if self.handles(&url) {
+            if self.local_login_server
+                && method == NavigationMethod::Get
+                && matches!(
+                    url_path.as_str(),
+                    "/seer2/config/ip/cncsr2login.61.com"
+                        | "/seer2/config/ip/sr2login.61.com"
+                        | "/seer2/config/ip/ctsr2login.61.com"
+                )
+            {
+                tracing::info!("Seer2 local login server override: {url_path} -> 127.0.0.1:5001");
+                return Ok(response(
+                    original_url,
+                    200,
+                    b"127.0.0.1:5001".to_vec(),
+                    NetworkRequestSource::Internal,
+                    None,
+                ));
+            }
+
+            if url_path == MAGIC_PATH {
+                let body = format!(r#"{{"version":"{}"}}"#, env!("CARGO_PKG_VERSION")).into_bytes();
+                return Ok(response(
+                    original_url,
+                    200,
+                    body,
+                    NetworkRequestSource::Internal,
+                    None,
+                ));
+            }
+
+            if url_path == FLASH_POLICY_PATH {
+                return Ok(response(
+                    original_url,
+                    200,
+                    FLASH_POLICY_DATA.as_bytes().to_vec(),
+                    NetworkRequestSource::Internal,
+                    None,
+                ));
+            }
+        }
+        if selected.is_none()
+            && (!self.handles(&url)
+                || url_path.ends_with('/')
+                || url_path.ends_with('\\')
+                || !url_path.starts_with("/seer2/"))
         {
-            tracing::info!("Seer2 local login server override: {url_path} -> 127.0.0.1:5001");
-            return Ok(response(
-                original_url,
-                200,
-                b"127.0.0.1:5001".to_vec(),
-                NetworkRequestSource::Internal,
-                None,
-            ));
-        }
-
-        if url_path == MAGIC_PATH {
-            let body = format!(r#"{{"version":"{}"}}"#, env!("CARGO_PKG_VERSION")).into_bytes();
-            return Ok(response(
-                original_url,
-                200,
-                body,
-                NetworkRequestSource::Internal,
-                None,
-            ));
-        }
-
-        if url_path == FLASH_POLICY_PATH {
-            return Ok(response(
-                original_url,
-                200,
-                FLASH_POLICY_DATA.as_bytes().to_vec(),
-                NetworkRequestSource::Internal,
-                None,
-            ));
-        }
-
-        if url_path.ends_with('/') || url_path.ends_with('\\') || !url_path.starts_with("/seer2/") {
             return Ok(response(
                 original_url,
                 403,
@@ -445,6 +650,98 @@ impl Seer2VirtualHttp {
             ));
         }
 
+        if !(self.handles(&url) && url_path.strip_prefix(SEER2_PATH) == Some(BLOOM_PATH))
+            && let Some(mut rule) = selected
+        {
+            let template = rule.target.clone();
+            rule.target = rule.expand(&url).map_err(|e| e.to_string())?;
+            let target = rule.destination().map_err(|e| e.to_string())?;
+            let result = match target {
+                Target::File(path) => {
+                    let bytes = tokio::task::spawn_blocking(move || read_file(&path, &template))
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .map_err(|e| format!("FileRule {} — {e}", rule.target))?;
+                    report_cache_metric(CacheMetricKey::Proxy);
+                    response(
+                        original_url,
+                        200,
+                        bytes,
+                        NetworkRequestSource::FileRule,
+                        Some(rule.target),
+                    )
+                }
+                Target::Game(dest) => {
+                    // Resolve once, using only the destination's proxy and cache key.
+                    let mut result = self
+                        .resource(dest, NavigationMethod::Get, None, Vec::new(), client)
+                        .await
+                        .map_err(|e| format!("Rewrite {} — {e}", rule.target))?;
+                    result.response.url = original_url;
+                    result.source = NetworkRequestSource::Rewrite;
+                    result.upstream_url = Some(rule.target);
+                    result
+                }
+                Target::Remote(dest) => {
+                    // A separate client keeps game cookies, headers and the original
+                    // query out of the replacement request and bypasses the game cache.
+                    if self.rewrite_client.get().is_none() {
+                        let http = reqwest::Client::builder()
+                            .timeout(Duration::from_secs(20))
+                            .build()
+                            .map_err(|e| e.to_string())?;
+                        let _ = self.rewrite_client.set(http);
+                    }
+                    let http = self
+                        .rewrite_client
+                        .get()
+                        .expect("initialized rewrite client");
+                    // Never relay form data to a different origin.
+                    let builder =
+                        if method == NavigationMethod::Post && url.origin() == dest.origin() {
+                            build_upstream_request(http, dest, method, request_body, vec![])
+                        } else {
+                            http.get(dest)
+                        };
+                    let remote = builder
+                        .send()
+                        .await
+                        .map_err(|e| format!("Rewrite {} — {e}", rule.target))?;
+                    let status = remote.status().as_u16();
+                    let headers = response_headers(&remote);
+                    let bytes = remote
+                        .bytes()
+                        .await
+                        .map_err(|e| format!("Rewrite {} — {e}", rule.target))?;
+                    report_cache_metric(CacheMetricKey::Fetch);
+                    Seer2Response {
+                        headers,
+                        ..response(
+                            original_url,
+                            status,
+                            bytes.to_vec(),
+                            NetworkRequestSource::Rewrite,
+                            Some(rule.target),
+                        )
+                    }
+                }
+            };
+            return Ok(result);
+        }
+        self.resource(url, method, request_body, request_headers, client)
+            .await
+    }
+
+    async fn resource(
+        &self,
+        url: Url,
+        method: NavigationMethod,
+        request_body: Option<(Vec<u8>, String)>,
+        request_headers: Vec<(String, String)>,
+        client: Option<reqwest::Client>,
+    ) -> Result<Seer2Response, String> {
+        let original_url = url.to_string();
+        let url_path = url.path().to_string();
         if method == NavigationMethod::Get
             && let Some(file_path) = self.proxy_file_path(&url_path)
             && file_path.is_file()
@@ -582,6 +879,7 @@ impl Seer2VirtualHttp {
                 .map_err(|error| error.to_string())?;
         let status = upstream_response.status().as_u16();
         let modified = response_modified_time(&upstream_response);
+        let headers = response_headers(&upstream_response);
         let body = upstream_response
             .bytes()
             .await
@@ -605,13 +903,16 @@ impl Seer2VirtualHttp {
             }));
         }
 
-        Ok(response(
-            original_url,
-            status,
-            body,
-            source,
-            Some(upstream_url_string),
-        ))
+        Ok(Seer2Response {
+            headers,
+            ..response(
+                original_url,
+                status,
+                body,
+                source,
+                Some(upstream_url_string),
+            )
+        })
     }
 
     async fn ensure_initial_cache_maintenance(&self) {
@@ -890,7 +1191,8 @@ impl RequestInterceptor for Seer2VirtualHttp {
         resolved_url: &Url,
         client: Option<reqwest::Client>,
     ) -> Option<OwnedFuture<InterceptedResponse, ErrorResponse>> {
-        if !self.handles(resolved_url) {
+        let selected = self.matching_rule(resolved_url, request.method());
+        if !self.handles(resolved_url) && selected.is_none() {
             return None;
         }
 
@@ -899,47 +1201,29 @@ impl RequestInterceptor for Seer2VirtualHttp {
         let request_url = url.to_string();
         let method = request.method();
         let request_body = request.body().clone();
-        let request_headers = request
+        let request_headers: Vec<_> = request
             .headers()
             .iter()
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect();
-        let monitor_id = seer2_network_monitor().begin(method.to_string(), request_url.clone());
+        let monitor_id = seer2_network_monitor().begin(
+            method.to_string(),
+            request_url.clone(),
+            HttpPreview::request(&request_headers, request_body.as_ref()),
+        );
         let started = Instant::now();
         Some(Box::pin(async move {
             let result = spawn_tokio(async move {
                 server
-                    .handle(url, method, request_body, request_headers, client)
+                    .dispatch(url, method, request_body, request_headers, client, selected)
                     .await
             })
             .await;
             let duration = started.elapsed().as_millis();
-            match result {
-                Ok(result) => {
-                    seer2_network_monitor().finish(
-                        monitor_id,
-                        duration,
-                        Some(result.response.status),
-                        result.source,
-                        Some(result.response.body.len()),
-                        result.upstream_url,
-                        None,
-                    );
-                    Ok(result.response)
-                }
-                Err(error) => {
-                    seer2_network_monitor().finish(
-                        monitor_id,
-                        duration,
-                        None,
-                        NetworkRequestSource::Error,
-                        None,
-                        None,
-                        Some(error.clone()),
-                    );
-                    Err(fetch_error(&request_url, error))
-                }
-            }
+            seer2_network_monitor().finish(monitor_id, duration, result.as_ref());
+            result
+                .map(|result| result.response)
+                .map_err(|error| fetch_error(&request_url, error))
         }))
     }
 }
@@ -998,6 +1282,7 @@ fn response(
     upstream_url: Option<String>,
 ) -> Seer2Response {
     Seer2Response {
+        headers: String::new(),
         response: InterceptedResponse {
             url,
             body,
@@ -1194,7 +1479,7 @@ fn extract_json_string_field<'a>(obj: &'a str, field_name: &str) -> Option<&'a s
     Some(&after_open[..close])
 }
 
-fn is_virtual_host(url: &Url) -> bool {
+pub(crate) fn is_virtual_host(url: &Url) -> bool {
     match url.host() {
         Some(Host::Domain(host)) => {
             let host = host.trim_end_matches('.');
@@ -1424,6 +1709,107 @@ fn is_cache_file_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resource_rules::{Action, Config};
+
+    #[tokio::test]
+    async fn resource_rules_live_overrides_and_query_priority() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rules.json");
+        let store = RuleStore::open(path.clone());
+        let url = Url::parse("http://seer2.client/seer2/res/a.swf?v=3")?;
+        let cache = dir.path().join("cache");
+        let mut server = Seer2VirtualHttp::new(&url, cache.clone(), Some(dir.path().join("proxy")))
+            .expect("virtual host");
+        server.set_rules(store.clone());
+        let live = server.clone();
+        let src = server.proxy_file_path(url.path()).expect("valid source");
+        fs::create_dir_all(src.parent().expect("proxy directory"))?;
+        fs::write(&src, b"original")?;
+        fs::write(src.with_file_name("b.swf"), b"rewritten")?;
+        let file = dir.path().join("test file.swf");
+        fs::write(&file, b"local")?;
+        let mut general = Rule::new(url.as_str(), Action::File);
+        general.target = file.display().to_string();
+        let mut exact = Rule::new(url.as_str(), Action::Rewrite);
+        exact.match_query = true;
+        exact.target = "/seer2/res/b.swf".into();
+        let mut reverse = Rule::new("/seer2/res/b.swf", Action::Rewrite);
+        reverse.target = "/seer2/res/a.swf".into();
+        store.save(Config {
+            enabled: true,
+            rules: vec![exact, general, reverse],
+        })?;
+        let get = |url| live.handle(url, NavigationMethod::Get, None, vec![], None);
+        let hit = get(url.clone()).await.expect("single rewrite");
+        assert_eq!(hit.response.url, url.as_str());
+        assert_eq!(hit.source, NetworkRequestSource::Rewrite);
+        assert_eq!(hit.response.body, b"rewritten");
+        let other = url.join("?v=4")?;
+        let hit = get(other.clone()).await.expect("file rule");
+        assert_eq!(hit.source, NetworkRequestSource::FileRule);
+        assert_eq!(hit.response.body, b"local");
+        fs::write(&file, b"updated")?;
+        assert_eq!(
+            get(other.clone()).await.expect("fresh file").response.body,
+            b"updated"
+        );
+        assert!(
+            live.handle(other.clone(), NavigationMethod::Post, None, vec![], None)
+                .await
+                .is_err()
+        );
+        fs::remove_file(file)?;
+        assert!(get(other).await.is_err());
+        let mut reloaded = RuleStore::open(path).snapshot();
+        assert_eq!(reloaded.rules.len(), 3);
+        reloaded.enabled = false;
+        store.save(reloaded)?;
+        assert_eq!(get(url).await.expect("original").response.body, b"original");
+        assert!(!cache.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resource_rules_remote_isolated_get() -> anyhow::Result<()> {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let dir = tempfile::tempdir()?;
+        let url = Url::parse("http://seer2.client/seer2/res/a.swf?original=123")?;
+        let cache = dir.path().join("cache");
+        let mut server = Seer2VirtualHttp::new(&url, cache.clone(), None).expect("virtual host");
+        let store = RuleStore::open(dir.path().join("rules.json"));
+        let mut rule = Rule::new(url.as_str(), Action::Rewrite);
+        rule.target = format!("http://{address}/replacement?only=target");
+        store.save(Config {
+            enabled: true,
+            rules: vec![rule],
+        })?;
+        server.set_rules(store);
+        let worker = std::thread::spawn(move || -> io::Result<String> {
+            let (mut stream, _) = listener.accept()?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut buffer = [0; 4096];
+            let len = stream.read(&mut buffer)?;
+            stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest",
+            )?;
+            Ok(String::from_utf8_lossy(&buffer[..len]).into_owned())
+        });
+        let headers = vec![("Cookie".to_string(), "test=private".to_string())];
+        let hit = server
+            .handle(url.clone(), NavigationMethod::Get, None, headers, None)
+            .await
+            .expect("local HTTP");
+        assert_eq!(hit.response.body, b"test");
+        assert!(hit.headers.contains("content-length: 4"));
+        assert_eq!(hit.response.url, url.as_str());
+        let request = worker.join().expect("HTTP worker")?;
+        assert!(request.starts_with("GET /replacement?only=target HTTP/1.1"));
+        assert!(!request.contains("private"));
+        assert!(!cache.exists());
+        Ok(())
+    }
 
     #[test]
     fn local_login_server_flag_comes_from_initial_movie_url() {
@@ -1434,8 +1820,10 @@ mod tests {
             ("?local=false", false),
             ("?otherlocal=ture", false),
         ] {
-            let url = Url::parse(&format!("http://seer2.client/seer2/Client.swf{query}")).unwrap();
-            let server = Seer2VirtualHttp::new(&url, PathBuf::from("cache"), None).unwrap();
+            let url = Url::parse(&format!("http://seer2.client/seer2/Client.swf{query}"))
+                .expect("client URL");
+            let server =
+                Seer2VirtualHttp::new(&url, PathBuf::from("cache"), None).expect("virtual HTTP");
             let cloned = server.clone();
             assert_eq!(server.local_login_server, expected, "{query}");
             assert_eq!(cloned.local_login_server, expected);
@@ -1445,19 +1833,20 @@ mod tests {
     #[tokio::test]
     async fn local_login_server_overrides_only_login_configs_before_proxy_or_cache() {
         let directory = tempfile::tempdir().expect("temporary directory");
-        let url = Url::parse("http://seer2.client/seer2/Client.swf?local=ture").unwrap();
+        let url = Url::parse("http://seer2.client/seer2/Client.swf?local=ture")
+            .expect("local client URL");
         let server = Seer2VirtualHttp::new(
             &url,
             directory.path().join("cache"),
             Some(directory.path().join("proxy")),
         )
-        .unwrap();
+        .expect("virtual HTTP");
         for host in ["cncsr2login.61.com", "sr2login.61.com", "ctsr2login.61.com"] {
-            let url =
-                Url::parse(&format!("http://seer2.client/seer2/config/ip/{host}?v=1")).unwrap();
-            let proxy_file = server.proxy_file_path(url.path()).unwrap();
-            fs::create_dir_all(proxy_file.parent().unwrap()).unwrap();
-            fs::write(&proxy_file, b"118.89.150.23:1863").unwrap();
+            let url = Url::parse(&format!("http://seer2.client/seer2/config/ip/{host}?v=1"))
+                .expect("login config URL");
+            let proxy_file = server.proxy_file_path(url.path()).expect("proxy path");
+            fs::create_dir_all(proxy_file.parent().expect("proxy parent")).expect("proxy dir");
+            fs::write(&proxy_file, b"118.89.150.23:1863").expect("proxy file write");
             let result = server
                 .handle(url.clone(), NavigationMethod::Get, None, Vec::new(), None)
                 .await
@@ -1467,11 +1856,15 @@ mod tests {
             assert_eq!(result.response.body, b"127.0.0.1:5001");
             assert_eq!(result.source, NetworkRequestSource::Internal);
             assert!(result.upstream_url.is_none());
-            assert_eq!(fs::read(proxy_file).unwrap(), b"118.89.150.23:1863");
+            assert_eq!(
+                fs::read(proxy_file).expect("proxy file read"),
+                b"118.89.150.23:1863"
+            );
         }
         assert!(!server.cache_directory.exists());
 
-        let other = Url::parse("http://seer2.client/seer2/config/ip/other.61.com").unwrap();
+        let other = Url::parse("http://seer2.client/seer2/config/ip/other.61.com")
+            .expect("other config URL");
         assert!(
             server
                 .handle(other, NavigationMethod::Get, None, Vec::new(), None)
@@ -1539,7 +1932,7 @@ mod tests {
     fn upstream_request_preserves_post_body_and_headers() {
         let request = build_upstream_request(
             &reqwest::Client::new(),
-            Url::parse("http://example.com/seer2/action").unwrap(),
+            Url::parse("http://example.com/seer2/action").expect("action URL"),
             NavigationMethod::Post,
             Some((
                 b"action=play".to_vec(),
@@ -1548,7 +1941,7 @@ mod tests {
             vec![("X-Seer2-Request".into(), "test".into())],
         )
         .build()
-        .unwrap();
+        .expect("upstream request");
 
         assert_eq!(request.method(), reqwest::Method::POST);
         assert_eq!(
@@ -1585,22 +1978,64 @@ mod tests {
     #[test]
     fn network_monitor_tracks_completed_requests() {
         let monitor = NetworkMonitor::default();
-        let id = monitor.begin("GET".to_string(), "http://seer2.client/test".to_string());
-        monitor.finish(
-            id,
-            12,
-            Some(200),
+        let request = HttpPreview::request(
+            &[("Authorization".into(), "private".into())],
+            Some(&(b"abc".to_vec(), "text/plain".into())),
+        );
+        let id = monitor.begin("POST".into(), "http://seer2.client/test".into(), request);
+        let hit = response(
+            String::new(),
+            200,
+            vec![0; 42],
             NetworkRequestSource::Cache,
-            Some(42),
-            None,
             None,
         );
+        monitor.finish(id, 12, Ok(&hit));
         let records = monitor.snapshot();
+        let request = records[0].request.as_ref().expect("request preview");
+        assert_eq!(request.body, b"abc");
+        assert!(!request.headers.contains("private"));
+        assert!(request.headers.contains("Content-Type: text/plain"));
+        let response_preview = records[0].response.as_ref().expect("response preview");
+        assert!(response_preview.binary);
+        assert!(response_preview.headers.is_empty());
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].duration_millis, Some(12));
         assert_eq!(records[0].status, Some(200));
         assert_eq!(records[0].source, NetworkRequestSource::Cache);
         assert_eq!(records[0].response_bytes, Some(42));
+    }
+
+    #[test]
+    fn monitor_caps_previews_and_retains_metadata() {
+        let monitor = NetworkMonitor::default();
+        let data = vec![b'a'; 70_000];
+        for _ in 0..=PREVIEW_BUDGET / 65536 {
+            monitor.begin(
+                "POST".into(),
+                "/seer2/item".into(),
+                HttpPreview::capture(String::new(), &data),
+            );
+        }
+        let records = monitor.snapshot();
+        assert!(records[0].request.is_none());
+        assert_eq!(records[0].url, "/seer2/item");
+        let preview = records
+            .last()
+            .expect("last record")
+            .request
+            .as_ref()
+            .expect("latest request preview");
+        assert_eq!(preview.body.len(), 65536);
+        assert_eq!(preview.len, 70000);
+        let swf = HttpPreview::capture(String::new(), &[b"CWS".as_slice(), &data].concat());
+        assert_eq!(swf.body.len(), 4096);
+        monitor.clear();
+        assert!(monitor.snapshot().is_empty());
+        assert_eq!(
+            monitor.state.lock().expect("monitor state").preview_bytes,
+            0
+        );
     }
 
     #[test]
@@ -1702,6 +2137,51 @@ mod tests {
         assert!(safe_relative_path("/seer2/C:/secret").is_none());
     }
 
+    #[tokio::test]
+    async fn external_rule_does_not_claim_unmatched_requests() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = RuleStore::open(dir.path().join("rules.json"));
+        let url = Url::parse("https://cdn.example/seer2/res/a%20b.xml?v=42")?;
+        let server = Seer2VirtualHttp::rules_only(&url, dir.path().join("cache"), store.clone())
+            .expect("rules");
+        let mut rule = Rule::new("", Action::File);
+        rule.source = "/seer2/(.*)".into();
+        rule.target = dir.path().join("files").join("$1").display().to_string();
+        fs::create_dir_all(dir.path().join("files/res"))?;
+        fs::write(dir.path().join("files/res/a b.xml"), "abc")?;
+        store.save(Config {
+            enabled: true,
+            rules: vec![rule],
+        })?;
+        let req = Request::get(url.to_string());
+        let hit = server
+            .intercept(&req, &url, None)
+            .expect("intercepted")
+            .await
+            .map_err(|_| anyhow::anyhow!("no response"))?;
+        assert_eq!(hit.body, b"abc");
+        assert_eq!(hit.url, url.as_str());
+        assert!(server.intercept(&req, &url.join("/other")?, None).is_none());
+        assert!(
+            server
+                .intercept(&Request::post(url.to_string(), None), &url, None)
+                .is_none()
+        );
+        assert!(
+            server
+                .intercept(&req, &Url::parse("file:///seer2/foo")?, None)
+                .is_none()
+        );
+        let unsafe_url = url.join("/seer2/%2e%2e%5coutside")?;
+        assert!(
+            server
+                .handle(unsafe_url, NavigationMethod::Get, None, vec![], None)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn only_local_http_hosts_are_intercepted() {
         let initial_url =
@@ -1731,8 +2211,9 @@ mod tests {
 
     #[test]
     fn proxy_root_changes_apply_to_existing_interceptor_clones() {
-        let url = Url::parse("http://seer2.client/seer2/Client.swf").unwrap();
-        let server = Seer2VirtualHttp::new(&url, PathBuf::from("cache"), None).unwrap();
+        let url = Url::parse("http://seer2.client/seer2/Client.swf").expect("client URL");
+        let server =
+            Seer2VirtualHttp::new(&url, PathBuf::from("cache"), None).expect("virtual HTTP");
         let active_request_handler = server.clone();
         assert_eq!(active_request_handler.proxy_file_path(url.path()), None);
 
@@ -1748,13 +2229,27 @@ mod tests {
 
     #[test]
     fn detects_fake_ip_ranges() {
-        assert!(is_fake_or_unusable_root_ip("198.18.1.191".parse().unwrap()));
-        assert!(is_fake_or_unusable_root_ip("198.19.255.1".parse().unwrap()));
-        assert!(is_fake_or_unusable_root_ip("100.64.0.10".parse().unwrap()));
-        assert!(is_fake_or_unusable_root_ip("127.0.0.1".parse().unwrap()));
-        assert!(is_fake_or_unusable_root_ip("fc00::1".parse().unwrap()));
-        assert!(!is_fake_or_unusable_root_ip("81.70.189.57".parse().unwrap()));
-        assert!(!is_fake_or_unusable_root_ip("198.20.0.1".parse().unwrap()));
+        assert!(is_fake_or_unusable_root_ip(
+            "198.18.1.191".parse().expect("valid IP")
+        ));
+        assert!(is_fake_or_unusable_root_ip(
+            "198.19.255.1".parse().expect("valid IP")
+        ));
+        assert!(is_fake_or_unusable_root_ip(
+            "100.64.0.10".parse().expect("valid IP")
+        ));
+        assert!(is_fake_or_unusable_root_ip(
+            "127.0.0.1".parse().expect("valid IP")
+        ));
+        assert!(is_fake_or_unusable_root_ip(
+            "fc00::1".parse().expect("valid IP")
+        ));
+        assert!(!is_fake_or_unusable_root_ip(
+            "81.70.189.57".parse().expect("valid IP")
+        ));
+        assert!(!is_fake_or_unusable_root_ip(
+            "198.20.0.1".parse().expect("valid IP")
+        ));
     }
 
     #[test]
@@ -1762,13 +2257,13 @@ mod tests {
         let alidns = r#"{"Status":0,"Question":{"name":"next-client-root.733702.xyz.","type":1},"Answer":[{"name":"next-client-root.733702.xyz.","TTL":287,"type":1,"data":"81.70.189.57"}]}"#;
         assert_eq!(
             parse_doh_json_ipv4_answers(alidns),
-            vec!["81.70.189.57".parse::<IpAddr>().unwrap()]
+            vec!["81.70.189.57".parse::<IpAddr>().expect("valid IP")]
         );
 
         let cloudflare_mixed = r#"{"Status":0,"Answer":[{"name":"a","type": 5,"data":"alias.example.com."},{"name":"alias","type": 1,"data":"198.18.0.5"},{"name":"alias","type": 1,"data":"81.70.189.57"}]}"#;
         assert_eq!(
             parse_doh_json_ipv4_answers(cloudflare_mixed),
-            vec!["81.70.189.57".parse::<IpAddr>().unwrap()]
+            vec!["81.70.189.57".parse::<IpAddr>().expect("valid IP")]
         );
 
         assert!(parse_doh_json_ipv4_answers(r#"{"Status":3}"#).is_empty());

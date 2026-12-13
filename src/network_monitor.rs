@@ -1,12 +1,14 @@
 use crate::locale::text;
-use ruffle_desktop::gui::{ThemePreference, load_system_fonts};
+use crate::resource_rules::{Action, RuleStore};
+use crate::rule_editor::RuleEditor;
+use crate::seer2_virtual_http::{
+    NetworkRequestRecord, NetworkRequestSource, seer2_network_monitor,
+};
 use anyhow::{Context as _, Result};
 use chrono::{DateTime, Local, Utc};
 use egui::{Color32, Label, Sense, TextWrapMode, ViewportId};
 use egui_extras::{Column, TableBuilder};
-use crate::seer2_virtual_http::{
-    NetworkRequestRecord, NetworkRequestSource, seer2_network_monitor,
-};
+use ruffle_desktop::gui::{ThemePreference, load_system_fonts};
 use ruffle_render_wgpu::descriptors::Descriptors;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -40,6 +42,7 @@ impl NetworkMonitorWindow {
         font_database: &fontdb::Database,
         locale: LanguageIdentifier,
         theme_preference: ThemePreference,
+        rules: RuleStore,
     ) -> Result<Self> {
         let window = Arc::new(
             event_loop
@@ -68,7 +71,19 @@ impl NetworkMonitorWindow {
         configure_surface(&surface, &descriptors, surface_format, size);
 
         let egui_context = egui::Context::default();
-        egui_context.set_fonts(load_system_fonts(font_database, locale.clone()));
+        let mut fonts = load_system_fonts(font_database, locale.clone());
+        // Use the same CJK fallback chain for monospaced headers and XML bodies.
+        let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+        let mono = fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default();
+        for name in fallback {
+            if !mono.contains(&name) {
+                mono.push(name);
+            }
+        }
+        egui_context.set_fonts(fonts);
         apply_theme(&egui_context, window.theme(), theme_preference);
         egui_extras::install_image_loaders(&egui_context);
         let mut egui_winit = egui_winit::State::new(
@@ -102,7 +117,7 @@ impl NetworkMonitorWindow {
             egui_renderer,
             locale,
             theme_preference,
-            view: NetworkMonitorView::new(),
+            view: NetworkMonitorView::new(rules),
             next_refresh: Instant::now() + REFRESH_INTERVAL,
         })
     }
@@ -192,7 +207,9 @@ impl NetworkMonitorWindow {
         let mut full_output = context.run_ui(raw_input, |ui| {
             ui.painter()
                 .rect_filled(ui.max_rect(), 0.0, ui.visuals().panel_fill);
-            view.show(locale, ui);
+            egui::Frame::NONE.inner_margin(8).show(ui, |ui| {
+                view.show(locale, ui);
+            });
         });
         self.egui_winit
             .handle_platform_output(&self.window, full_output.platform_output);
@@ -293,79 +310,200 @@ fn apply_theme(context: &egui::Context, system_theme: Option<Theme>, preference:
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum Detail {
+    #[default]
+    Overview,
+    RequestHeaders,
+    RequestBody,
+    ResponseHeaders,
+    ResponseBody,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Requests,
+    Rules,
+    Help,
+}
+
 struct NetworkMonitorView {
+    page: Page,
+    editor: RuleEditor,
     filter: String,
     selected_request: Option<u64>,
+    detail: Detail,
+    hex: Option<bool>,
+    detail_height: Option<f32>,
+    splitter_offset: Option<f32>,
 }
 
 impl NetworkMonitorView {
-    fn new() -> Self {
+    fn new(rules: RuleStore) -> Self {
         Self {
+            page: Page::Requests,
+            editor: RuleEditor::new(rules),
             filter: String::new(),
             selected_request: None,
+            detail: Detail::default(),
+            hex: None,
+            detail_height: None,
+            splitter_offset: None,
         }
     }
 
     fn show(&mut self, locale: &LanguageIdentifier, ui: &mut egui::Ui) {
+        let t = |id: &'static str| text(locale, id);
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.page, Page::Requests, t("rules-requests"));
+            ui.selectable_value(&mut self.page, Page::Rules, t("rules-title"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.selectable_value(&mut self.page, Page::Help, t("monitor-help"));
+            });
+        });
+        ui.separator();
+        match self.page {
+            Page::Help => {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for (heading, messages) in [(
+                        "rules-title",
+                        &[
+                            "rules-help",
+                            "help-match",
+                            "help-order",
+                            "rules-rewrite-help",
+                        ][..],
+                    )] {
+                        ui.strong(t(heading));
+                        for &message in messages {
+                            ui.label(t(message));
+                        }
+                        ui.add_space(10.0);
+                    }
+                    ui.strong(t("help-examples"));
+                    ui.label(t("help-input"));
+                    ui.code("http://seer2.client/seer2/res/pet/516.swf?v=123");
+                    for (expr, target, key) in [
+                        ("/seer2/", "http://example.com/2", "example-fixed"),
+                        ("/seer2/(.*)", "http://example.com/2/$1", "example-url"),
+                        (
+                            r"regex:/seer2/res/([^/]+)/(\d+)\.swf",
+                            "https://example.com/$2/$1.swf",
+                            "example-groups",
+                        ),
+                        (
+                            "regex:/seer2/(.*)",
+                            r"D:\sync\seer2.61.com\$1",
+                            "example-file",
+                        ),
+                    ] {
+                        ui.add_space(5.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.code(expr);
+                            ui.label("→");
+                            ui.code(target);
+                        });
+                        ui.label(t(key));
+                    }
+                    for (heading, messages) in [
+                        ("farx-import", ["help-farx", "help-limit"]),
+                        ("rules-requests", ["help-details", "help-privacy"]),
+                    ] {
+                        ui.add_space(10.0);
+                        ui.strong(t(heading));
+                        for key in messages {
+                            ui.label(t(key));
+                        }
+                    }
+                    ui.add_space(10.0);
+                    ui.strong(t("help-config"));
+                    ui.label(self.editor.config_path());
+                });
+                return;
+            }
+            Page::Rules => {
+                self.editor.show(locale, ui);
+                return;
+            }
+            Page::Requests => {}
+        }
         let records = seer2_network_monitor().snapshot();
+        self.requests(locale, ui, &records);
+    }
+
+    fn requests(
+        &mut self,
+        locale: &LanguageIdentifier,
+        ui: &mut egui::Ui,
+        records: &[Arc<NetworkRequestRecord>],
+    ) {
+        let t = |id: &'static str| text(locale, id);
+        let old_filter = self.filter.clone();
         let filter = self.filter.trim().to_lowercase();
         let visible: Vec<_> = records
             .iter()
+            .rev()
             .filter(|record| request_matches(record, &filter))
             .collect();
-        let pending = records
-            .iter()
-            .filter(|record| record.source == NetworkRequestSource::Pending)
-            .count();
-        let failed = records
+        let failed = visible
             .iter()
             .filter(|record| {
                 record.source == NetworkRequestSource::Error
                     || record.status.is_some_and(|status| status >= 400)
             })
             .count();
-
         ui.horizontal(|ui| {
-            if ui.button(text(locale, "network-monitor-clear")).clicked() {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.filter)
+                    .desired_width((ui.available_width() - 245.0).clamp(110.0, 420.0))
+                    .hint_text(t("network-monitor-filter")),
+            );
+            if ui.button(t("network-monitor-clear")).clicked() {
                 seer2_network_monitor().clear();
                 self.selected_request = None;
             }
-            ui.label(text(locale, "network-monitor-filter"));
-            ui.text_edit_singleline(&mut self.filter);
-            ui.separator();
-            ui.label(format!(
-                "{} / {}  |  {}: {}  |  {}: {}",
-                visible.len(),
-                records.len(),
-                text(locale, "network-monitor-pending"),
-                pending,
-                text(locale, "network-monitor-failed"),
-                failed
-            ));
+            ui.weak(format!("{} / {}", visible.len(), records.len()));
+            if failed > 0 {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    format!("{} {}", t("network-monitor-failed"), failed),
+                );
+            }
         });
         ui.separator();
+        if let Some(id) = self.selected_request {
+            if let Some(record) = visible.iter().find(|record| record.id == id) {
+                self.split_details(locale, ui, record);
+            } else {
+                self.selected_request = None;
+            }
+        }
 
         let row_height = egui::TextStyle::Body
             .resolve(ui.style())
             .size
             .max(ui.spacing().interact_size.y);
-        let table_height = if self.selected_request.is_some() {
-            (ui.available_height() - 145.0).max(120.0)
-        } else {
-            ui.available_height()
-        };
-
-        TableBuilder::new(ui)
+        // Clip table paint AND interactions to the remaining area. Egui's
+        // minimum scroll height and fractional rows can extend past the splitter.
+        let mut bounds = ui.available_rect_before_wrap();
+        bounds.max.y -= 2.0;
+        ui.shrink_clip_rect(bounds);
+        let mut table = TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
             .sense(Sense::click())
-            .max_scroll_height(table_height)
+            .min_scrolled_height(0.0)
+            .max_scroll_height((bounds.height() - 26.0).max(0.0))
             .column(Column::exact(56.0))
             .column(Column::exact(58.0))
             .column(Column::exact(82.0))
             .column(Column::exact(92.0))
             .column(Column::exact(74.0))
-            .column(Column::remainder())
+            .column(Column::remainder());
+        if old_filter != self.filter {
+            table = table.vertical_scroll_offset(0.0);
+        }
+        table
             .header(22.0, |mut header| {
                 table_header(&mut header, locale, "network-monitor-method");
                 table_header(&mut header, locale, "network-monitor-status");
@@ -374,77 +512,334 @@ impl NetworkMonitorView {
                 table_header(&mut header, locale, "network-monitor-size");
                 table_header(&mut header, locale, "network-monitor-url");
             })
-            .body(|mut body| {
-                for record in visible.iter().rev() {
-                    body.row(row_height, |mut row| {
-                        row.set_selected(self.selected_request == Some(record.id));
-                        row.col(|ui| {
-                            ui.label(&record.method);
-                        });
-                        row.col(|ui| {
-                            let status = record
-                                .status
-                                .map_or_else(|| "-".to_string(), |value| value.to_string());
-                            ui.colored_label(status_color(record), status);
-                        });
-                        row.col(|ui| {
-                            ui.label(record.source.as_str());
-                        });
-                        row.col(|ui| {
-                            ui.label(format_duration(record.duration_millis));
-                        });
-                        row.col(|ui| {
-                            ui.label(format_bytes(record.response_bytes));
-                        });
-                        row.col(|ui| {
-                            ui.add(
-                                Label::new(&record.url)
-                                    .selectable(false)
-                                    .wrap_mode(TextWrapMode::Truncate),
-                            )
-                            .on_hover_text(&record.url);
-                        });
-                        if row.response().clicked() {
-                            self.selected_request = Some(record.id);
-                        }
+            .body(|body| {
+                body.rows(row_height, visible.len(), |mut row| {
+                    let record = visible[row.index()];
+                    row.set_selected(self.selected_request == Some(record.id));
+                    row.col(|ui| {
+                        ui.label(&record.method);
                     });
-                }
-            });
-
-        if let Some(record) = self
-            .selected_request
-            .and_then(|id| records.iter().find(|record| record.id == id))
-        {
-            ui.separator();
-            egui::ScrollArea::vertical()
-                .max_height(125.0)
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.strong(text(locale, "network-monitor-started"));
-                        ui.label(format_started_at(record.started_at_millis));
-                        ui.separator();
-                        ui.strong(text(locale, "network-monitor-duration"));
+                    row.col(|ui| {
+                        let status = record
+                            .status
+                            .map_or_else(|| "-".to_string(), |value| value.to_string());
+                        ui.colored_label(status_color(record), status);
+                    });
+                    row.col(|ui| {
+                        ui.label(record.source.as_str());
+                    });
+                    row.col(|ui| {
                         ui.label(format_duration(record.duration_millis));
                     });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.strong(text(locale, "network-monitor-url"));
-                        ui.monospace(&record.url);
+                    row.col(|ui| {
+                        ui.label(format_bytes(record.response_bytes));
                     });
-                    if let Some(upstream) = &record.upstream_url {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.strong(text(locale, "network-monitor-upstream"));
-                            ui.monospace(upstream);
-                        });
+                    row.col(|ui| {
+                        ui.add(
+                            Label::new(&record.url)
+                                .selectable(false)
+                                .wrap_mode(TextWrapMode::Truncate),
+                        )
+                        .on_hover_text(&record.url);
+                    });
+                    let response = row.response();
+                    if response.clicked() || response.secondary_clicked() {
+                        if self.selected_request != Some(record.id) {
+                            self.hex = None;
+                        }
+                        self.selected_request = Some(record.id);
                     }
-                    if let Some(error) = &record.error {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.strong(text(locale, "network-monitor-error"));
-                            ui.colored_label(Color32::RED, error);
+                    if self.selected_request == Some(record.id) {
+                        response.context_menu(|ui| {
+                            if self.rule_actions(locale, ui, record) {
+                                ui.close();
+                            }
                         });
                     }
                 });
+            });
+    }
+
+    fn split_details(
+        &mut self,
+        locale: &LanguageIdentifier,
+        ui: &mut egui::Ui,
+        record: &NetworkRequestRecord,
+    ) {
+        use egui::{Event, PointerButton};
+        let area = ui.available_rect_before_wrap();
+        let max = (area.height() - 95.0).max(112.0);
+        let mut height = self
+            .detail_height
+            .unwrap_or(area.height() * 0.48)
+            .clamp(112.0, max);
+        let grip = |h: f32| {
+            egui::Rect::from_min_size(
+                egui::pos2(area.left(), area.bottom() - h),
+                egui::vec2(area.width(), 10.0),
+            )
+        };
+        let start = grip(height);
+        // Windows can batch press, move and release between redraws. Read in
+        // order so short drags also resize the panel on the release frame.
+        ui.input(|input| {
+            for event in &input.events {
+                match event {
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        ..
+                    } => {
+                        self.splitter_offset = start.contains(*pos).then_some(pos.y - start.top());
+                    }
+                    Event::PointerMoved(pos)
+                    | Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        ..
+                    } => {
+                        if let Some(offset) = self.splitter_offset {
+                            height = (area.bottom() - pos.y + offset).clamp(112.0, max);
+                            self.detail_height = Some(height);
+                            if matches!(event, Event::PointerButton { .. }) {
+                                self.splitter_offset = None;
+                            }
+                        }
+                    }
+                    Event::PointerGone | Event::WindowFocused(false) => self.splitter_offset = None,
+                    _ => {}
+                }
+            }
+        });
+        egui::Panel::bottom("network-details")
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE)
+            .exact_size(height)
+            .show(ui, |ui| {
+                ui.take_available_height();
+                let (rect, response) = ui.allocate_exact_size(grip(height).size(), Sense::drag());
+                let active = response.hovered() || self.splitter_offset.is_some();
+                if active {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                }
+                let color = if active {
+                    ui.visuals().selection.stroke.color
+                } else {
+                    ui.visuals().weak_text_color()
+                };
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.center().y,
+                    ui.visuals().widgets.noninteractive.bg_stroke,
+                );
+                ui.painter().rect_filled(
+                    egui::Rect::from_center_size(rect.center(), egui::vec2(46.0, 3.0)),
+                    1.5,
+                    color,
+                );
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(6, 0))
+                    .show(ui, |ui| self.details(locale, ui, record));
+            });
+    }
+
+    fn details(
+        &mut self,
+        locale: &LanguageIdentifier,
+        ui: &mut egui::Ui,
+        record: &NetworkRequestRecord,
+    ) {
+        let t = |id: &'static str| text(locale, id);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("×").clicked() {
+                self.selected_request = None;
+            }
+            for (tab, key) in [
+                (Detail::Overview, "monitor-overview"),
+                (Detail::RequestHeaders, "monitor-request-headers"),
+                (Detail::RequestBody, "monitor-request-body"),
+                (Detail::ResponseHeaders, "monitor-response-headers"),
+                (Detail::ResponseBody, "monitor-response-body"),
+            ] {
+                if ui.selectable_value(&mut self.detail, tab, t(key)).changed() {
+                    self.hex = None;
+                }
+            }
+        });
+        ui.separator();
+        let scroll = egui::ScrollArea::vertical()
+            .min_scrolled_height(0.0)
+            .id_salt(("detail", self.detail, record.id));
+        if self.detail == Detail::Overview {
+            scroll.show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(&record.method);
+                    ui.label(format_started_at(record.started_at_millis));
+                    ui.label(format_duration(record.duration_millis));
+                    if ui.button(t("monitor-copy-url")).clicked() {
+                        ui.ctx().copy_text(record.url.clone());
+                    }
+                    self.rule_actions(locale, ui, record);
+                });
+                ui.add(Label::new(&record.url).selectable(true).wrap());
+                if let Some(upstream) = &record.upstream_url {
+                    let key = if matches!(
+                        record.source,
+                        NetworkRequestSource::FileRule | NetworkRequestSource::Rewrite
+                    ) {
+                        "rules-target"
+                    } else {
+                        "network-monitor-upstream"
+                    };
+                    ui.strong(t(key));
+                    ui.add(Label::new(upstream).selectable(true).wrap());
+                }
+                if let Some(error) = &record.error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+            });
+            return;
+        }
+        let request = matches!(self.detail, Detail::RequestHeaders | Detail::RequestBody);
+        if !request && record.source == NetworkRequestSource::Pending {
+            ui.weak(t("network-monitor-pending"));
+            return;
+        }
+        if !request && let Some(err) = &record.error {
+            scroll.show(ui, |ui| ui.colored_label(ui.visuals().error_fg_color, err));
+            return;
+        }
+        let Some(preview) = (if request {
+            &record.request
+        } else {
+            &record.response
+        }) else {
+            ui.weak(t("monitor-expired"));
+            return;
+        };
+        let headers = matches!(
+            self.detail,
+            Detail::RequestHeaders | Detail::ResponseHeaders
+        );
+        if headers && preview.headers.is_empty() {
+            ui.weak(t(if request {
+                "monitor-no-request-headers"
+            } else {
+                "monitor-no-response-headers"
+            }));
+            return;
+        }
+        if !headers && preview.body.is_empty() {
+            ui.weak(t("monitor-empty"));
+            return;
+        }
+        let mut hex = self.hex.unwrap_or(preview.binary);
+        let copy = ui
+            .horizontal(|ui| {
+                if !headers {
+                    ui.selectable_value(&mut hex, false, t("monitor-text"));
+                    ui.selectable_value(&mut hex, true, "Hex");
+                    self.hex = Some(hex);
+                    let shown = format_bytes(Some(preview.body.len()));
+                    if preview.len > preview.body.len() {
+                        ui.weak(format!(
+                            "{} {} / {}",
+                            t("monitor-preview"),
+                            shown,
+                            format_bytes(Some(preview.len))
+                        ));
+                    } else {
+                        ui.weak(shown);
+                    }
+                }
+                ui.button(t("monitor-copy")).clicked()
+            })
+            .inner;
+        if !headers && hex {
+            let rows = preview.body.chunks(16);
+            if copy {
+                ui.ctx().copy_text(
+                    rows.clone()
+                        .enumerate()
+                        .map(|(i, r)| hex_line(i, r))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            }
+            let height = ui.text_style_height(&egui::TextStyle::Monospace);
+            scroll.id_salt(("hex", record.id, self.detail)).show_rows(
+                ui,
+                height,
+                rows.len(),
+                |ui, range| {
+                    for i in range {
+                        let start = i * 16;
+                        ui.monospace(hex_line(
+                            i,
+                            &preview.body[start..(start + 16).min(preview.body.len())],
+                        ));
+                    }
+                },
+            );
+        } else {
+            let content = if headers {
+                std::borrow::Cow::Borrowed(preview.headers.as_str())
+            } else {
+                String::from_utf8_lossy(&preview.body)
+            };
+            if copy {
+                ui.ctx().copy_text(content.to_string());
+            }
+            scroll.show(ui, |ui| {
+                ui.add(
+                    Label::new(egui::RichText::new(content.as_ref()).monospace())
+                        .selectable(true)
+                        .wrap(),
+                );
+            });
         }
     }
+
+    fn rule_actions(
+        &mut self,
+        locale: &LanguageIdentifier,
+        ui: &mut egui::Ui,
+        record: &NetworkRequestRecord,
+    ) -> bool {
+        for (key, action) in [
+            ("rules-file", Action::File),
+            ("rules-rewrite", Action::Rewrite),
+        ] {
+            if ui.button(text(locale, key)).clicked() {
+                self.editor.start(&record.url, &record.method, action);
+                self.page = Page::Rules;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn hex_line(row: usize, data: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut bytes = String::new();
+    for b in data {
+        let _ = write!(bytes, "{b:02X} ");
+    }
+    let ascii: String = data
+        .iter()
+        .map(|&v| {
+            if v.is_ascii_graphic() || v == b' ' {
+                v as char
+            } else {
+                '.'
+            }
+        })
+        .collect();
+    format!("{:08X}  {bytes:48} {ascii}", row * 16)
 }
 
 fn table_header(
@@ -520,4 +915,129 @@ fn format_started_at(started_at_millis: u128) -> String {
                 .to_string()
         })
         .unwrap_or_else(|| "-".to_string())
+}
+
+// Exercise the real table, splitter and preview without a native window or GPU.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::seer2_virtual_http::HttpPreview;
+    use egui::{Event, Pos2, RawInput, Rect, Shape, pos2, vec2};
+
+    #[test]
+    fn scrolling_and_resizing_keep_rows_above_detail_tabs() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let locale = "zh-CN".parse::<LanguageIdentifier>()?;
+        let body = Arc::new(HttpPreview {
+            body: vec![0; 2048],
+            len: 2048,
+            binary: true,
+            ..Default::default()
+        });
+        let records: Vec<_> = (0..25)
+            .map(|id| {
+                Arc::new(NetworkRequestRecord {
+                    id,
+                    started_at_millis: 0,
+                    duration_millis: Some(20),
+                    method: "GET".into(),
+                    url: format!(
+                        "http://seer2.client/seer2/res/{}/{id}.swf",
+                        if id < 11 { "equip" } else { "pet" }
+                    ),
+                    status: Some(if id == 2 { 404 } else { 200 }),
+                    source: NetworkRequestSource::Cache,
+                    request: None,
+                    response: Some(body.clone()),
+                    response_bytes: Some(body.len),
+                    upstream_url: None,
+                    error: None,
+                })
+            })
+            .collect();
+        for (scale, width, height) in [(1., 1050., 560.), (1.5, 1050., 550.), (1.5, 620., 320.)] {
+            let ctx = egui::Context::default();
+            let mut view = NetworkMonitorView::new(RuleStore::open(dir.path().join("rules.json")));
+            view.filter = "ip".into();
+            view.detail = Detail::ResponseBody;
+            view.selected_request = Some(9);
+            let mut frame = |events: Vec<Event>| {
+                let mut input = RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, height))),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .entry(ViewportId::ROOT)
+                    .or_default()
+                    .native_pixels_per_point = Some(scale);
+                let mut out = ctx.run_ui(input, |ui| {
+                    egui::Frame::NONE
+                        .inner_margin(8)
+                        .show(ui, |ui| view.requests(&locale, ui, &records));
+                });
+                out.textures_delta.clear();
+                assert_eq!(out.pixels_per_point, scale);
+                let mut bottom = 0f32;
+                let mut top = height;
+                let mut tabs = 0;
+                for item in &out.shapes {
+                    if let Shape::Text(label) = &item.shape {
+                        let s = label.galley.text();
+                        if s == "GET" {
+                            bottom = bottom.max(item.clip_rect.bottom());
+                        }
+                        if ["概览", "请求头", "请求体", "响应头", "响应体"].contains(&s)
+                        {
+                            top = top.min(label.pos.y);
+                            tabs += 1;
+                        }
+                    }
+                }
+                assert_eq!(tabs, 5);
+                assert!(bottom > 0.0 && bottom < top, "row clip {bottom}, tab {top}");
+                bottom
+            };
+            frame(vec![]);
+            let p = pos2(310., 116.);
+            frame(vec![
+                Event::PointerMoved(p),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0., -200.),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Default::default(),
+                },
+            ]);
+            let bottom = frame(vec![]);
+            let start = pos2(305., bottom + 7.);
+            let end = start - vec2(0., 32.);
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(vec![Event::PointerMoved(start)]);
+            if scale == 1.0 {
+                frame(vec![
+                    button(start, true),
+                    Event::PointerMoved(end),
+                    button(end, false),
+                ]);
+            } else {
+                frame(vec![button(start, true)]);
+                frame(vec![Event::PointerMoved(end)]);
+                frame(vec![button(end, false)]);
+            }
+            let after = frame(vec![]);
+            assert!(
+                after < bottom - 15.0,
+                "splitter did not move: {bottom} -> {after} ({width}, {height}, {scale})"
+            );
+        }
+        Ok(())
+    }
 }
