@@ -71,7 +71,7 @@ pub(crate) fn load_app_icon() -> Option<winit::window::Icon> {
 static GLOBAL: tracing_tracy::client::ProfiledAllocator<std::alloc::System> =
     tracing_tracy::client::ProfiledAllocator::new(std::alloc::System, 0);
 
-#[cfg(not(feature = "tracy"))]
+#[cfg(all(feature = "alloc_stats", not(feature = "tracy")))]
 mod counting_alloc {
     use std::alloc::{GlobalAlloc, Layout};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -140,25 +140,28 @@ mod counting_alloc {
     }
 }
 
-#[cfg(not(feature = "tracy"))]
+#[cfg(all(feature = "alloc_stats", not(feature = "tracy")))]
 #[global_allocator]
 static GLOBAL: counting_alloc::CountingAllocator<mimalloc::MiMalloc> =
     counting_alloc::CountingAllocator(mimalloc::MiMalloc);
 
-fn rust_heap_stats() -> (u64, u64, u64) {
-    #[cfg(not(feature = "tracy"))]
-    {
-        use std::sync::atomic::Ordering;
-        (
-            counting_alloc::RUST_LIVE_BYTES.load(Ordering::Relaxed),
-            counting_alloc::RUST_PEAK_BYTES.load(Ordering::Relaxed),
-            counting_alloc::RUST_LIVE_ALLOCS.load(Ordering::Relaxed),
-        )
-    }
-    #[cfg(feature = "tracy")]
-    {
-        (0, 0, 0)
-    }
+#[cfg(not(any(feature = "tracy", feature = "alloc_stats")))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(all(feature = "alloc_stats", not(feature = "tracy")))]
+fn rust_heap_stats() -> Option<(u64, u64, u64)> {
+    use std::sync::atomic::Ordering;
+    Some((
+        counting_alloc::RUST_LIVE_BYTES.load(Ordering::Relaxed),
+        counting_alloc::RUST_PEAK_BYTES.load(Ordering::Relaxed),
+        counting_alloc::RUST_LIVE_ALLOCS.load(Ordering::Relaxed),
+    ))
+}
+
+#[cfg(not(all(feature = "alloc_stats", not(feature = "tracy"))))]
+fn rust_heap_stats() -> Option<(u64, u64, u64)> {
+    None
 }
 
 #[derive(Parser, Debug)]
@@ -518,7 +521,7 @@ impl DesktopExtension for Seer2Extension {
     }
 
     fn extra_process_metrics(&self) -> Option<String> {
-        let (rust_live_bytes, rust_peak_bytes, rust_allocs) = rust_heap_stats();
+        let (rust_live_bytes, rust_peak_bytes, rust_allocs) = rust_heap_stats()?;
         Some(format!(
             "rust_live_mb={:.1} rust_peak_mb={:.1} rust_allocs={}",
             rust_live_bytes as f64 / 1_048_576.0,

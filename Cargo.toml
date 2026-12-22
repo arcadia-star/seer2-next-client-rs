@@ -60,6 +60,7 @@ OriginalFilename = "seer2-next-client-rs.exe"
 [features]
 default = []
 demo120 = ["ruffle_desktop/demo120"]
+alloc_stats = []
 shell-completions = ["ruffle_desktop/shell-completions"]
 jpegxr = ["ruffle_desktop/jpegxr"]
 avm2_debug = ["ruffle_desktop/avm2_debug"]
@@ -72,6 +73,9 @@ sandbox = ["ruffle_desktop/sandbox"]
 
 [profile.release]
 panic = "abort"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
 
 [profile.release.build-override]
 opt-level = 0
