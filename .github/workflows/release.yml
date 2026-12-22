@@ -94,8 +94,8 @@ jobs:
             echo "ruffle_ref=${RUFFLE_REF}"
           } >> "${GITHUB_OUTPUT}"
 
-  build:
-    name: Build Windows (${{ matrix.label }})
+  build-windows:
+    name: Build Windows x64 (${{ matrix.label }})
     needs: check-version
     if: needs.check-version.outputs.should_release == 'true'
     runs-on: windows-latest
@@ -155,7 +155,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: seer2-next-client-rs
-          key: ${{ matrix.variant }}
+          key: windows-${{ matrix.variant }}
 
       - name: Build release binary
         shell: pwsh
@@ -174,7 +174,7 @@ jobs:
         run: |
           $version = '${{ needs.check-version.outputs.version }}'
           $archiveName = "seer2-next-client-rs-v$version-${{ matrix.archive_suffix }}.zip"
-          $stage = Join-Path $PWD "stage-${{ matrix.variant }}"
+          $stage = Join-Path $PWD "stage-windows-${{ matrix.variant }}"
           $dist = Join-Path $PWD "dist"
 
           New-Item -ItemType Directory -Force -Path $stage, $dist | Out-Null
@@ -187,13 +187,284 @@ jobs:
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.variant }}
+          name: release-windows-${{ matrix.variant }}
           path: dist/*.zip
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux x64 (${{ matrix.label }})
+    needs: check-version
+    if: needs.check-version.outputs.should_release == 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: standard
+            label: Standard
+            cargo_features: fontconfig-dlopen
+            bin_name: seer2-next-client-rs
+            archive_suffix: linux-x64
+          - variant: 120hz
+            label: 120Hz (demo120)
+            cargo_features: fontconfig-dlopen,demo120
+            bin_name: seer2-next-client-rs-120hz
+            archive_suffix: linux-x64-120hz
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout seer2-next-client-rs
+        uses: actions/checkout@v4
+        with:
+          path: seer2-next-client-rs
+          fetch-depth: 0
+
+      - name: Checkout Ruffle dependency (ukuq/ruffle)
+        shell: bash
+        env:
+          RUFFLE_REPO: ${{ vars.RUFFLE_REPOSITORY || 'ukuq/ruffle' }}
+          RUFFLE_REF: ${{ needs.check-version.outputs.ruffle_ref }}
+          RUFFLE_TOKEN: ${{ secrets.RUFFLE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${RUFFLE_TOKEN}" ]]; then
+            REPO_URL="https://x-access-token:${RUFFLE_TOKEN}@github.com/${RUFFLE_REPO}.git"
+          else
+            REPO_URL="https://github.com/${RUFFLE_REPO}.git"
+          fi
+          git init ruffle
+          git -C ruffle remote add origin "${REPO_URL}"
+          git -C ruffle fetch --depth 1 origin "${RUFFLE_REF}"
+          git -C ruffle checkout FETCH_HEAD
+          git -C ruffle log -1 --oneline
+
+      - name: Install Linux build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y pkg-config $(cat ruffle/.github/linux-dependencies.txt)
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: seer2-next-client-rs
+          key: linux-${{ matrix.variant }}
+
+      - name: Build release binary
+        shell: bash
+        working-directory: seer2-next-client-rs
+        run: |
+          set -euo pipefail
+          echo "Running: cargo build --release --features ${{ matrix.cargo_features }}"
+          cargo build --release --features "${{ matrix.cargo_features }}"
+
+      - name: Package release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.check-version.outputs.version }}"
+          ARCHIVE_NAME="seer2-next-client-rs-v${VERSION}-${{ matrix.archive_suffix }}.tar.gz"
+          STAGE="${PWD}/stage-linux-${{ matrix.variant }}"
+          DIST="${PWD}/dist"
+
+          mkdir -p "${STAGE}" "${DIST}"
+          cp "seer2-next-client-rs/target/release/seer2-next-client-rs" "${STAGE}/${{ matrix.bin_name }}"
+          chmod +x "${STAGE}/${{ matrix.bin_name }}"
+          cp "seer2-next-client-rs/LICENSE.md" "${STAGE}/LICENSE.md"
+
+          (cd "${STAGE}" && tar -czf "${DIST}/${ARCHIVE_NAME}" "${{ matrix.bin_name }}" LICENSE.md)
+          ls -lh "${DIST}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.variant }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS Universal (${{ matrix.label }})
+    needs: check-version
+    if: needs.check-version.outputs.should_release == 'true'
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: standard
+            label: Standard
+            cargo_features: fontconfig-dlopen
+            bin_name: seer2-next-client-rs
+            app_name: Seer2 Next Client.app
+            display_name: '阿卡迪亚:传说'
+            bundle_id: com.arcadiastar.seer2-next-client
+            archive_suffix: macos-universal
+          - variant: 120hz
+            label: 120Hz (demo120)
+            cargo_features: fontconfig-dlopen,demo120
+            bin_name: seer2-next-client-rs-120hz
+            app_name: Seer2 Next Client 120Hz.app
+            display_name: '阿卡迪亚:传说 120Hz'
+            bundle_id: com.arcadiastar.seer2-next-client.120hz
+            archive_suffix: macos-universal-120hz
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout seer2-next-client-rs
+        uses: actions/checkout@v4
+        with:
+          path: seer2-next-client-rs
+          fetch-depth: 0
+
+      - name: Checkout Ruffle dependency (ukuq/ruffle)
+        shell: bash
+        env:
+          RUFFLE_REPO: ${{ vars.RUFFLE_REPOSITORY || 'ukuq/ruffle' }}
+          RUFFLE_REF: ${{ needs.check-version.outputs.ruffle_ref }}
+          RUFFLE_TOKEN: ${{ secrets.RUFFLE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${RUFFLE_TOKEN}" ]]; then
+            REPO_URL="https://x-access-token:${RUFFLE_TOKEN}@github.com/${RUFFLE_REPO}.git"
+          else
+            REPO_URL="https://github.com/${RUFFLE_REPO}.git"
+          fi
+          git init ruffle
+          git -C ruffle remote add origin "${REPO_URL}"
+          git -C ruffle fetch --depth 1 origin "${RUFFLE_REF}"
+          git -C ruffle checkout FETCH_HEAD
+          git -C ruffle log -1 --oneline
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: seer2-next-client-rs
+          key: macos-${{ matrix.variant }}
+
+      - name: Build release binary (arm64)
+        shell: bash
+        working-directory: seer2-next-client-rs
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+        run: |
+          set -euo pipefail
+          cargo build --release --target aarch64-apple-darwin --features "${{ matrix.cargo_features }}"
+
+      - name: Build release binary (x86_64)
+        shell: bash
+        working-directory: seer2-next-client-rs
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '10.15'
+        run: |
+          set -euo pipefail
+          cargo build --release --target x86_64-apple-darwin --features "${{ matrix.cargo_features }}"
+
+      - name: Package universal .app bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.check-version.outputs.version }}"
+          ARCHIVE_NAME="seer2-next-client-rs-v${VERSION}-${{ matrix.archive_suffix }}.tar.gz"
+          STAGE="${PWD}/stage-macos-${{ matrix.variant }}"
+          DIST="${PWD}/dist"
+          APP_NAME="${{ matrix.app_name }}"
+          APP_DIR="${STAGE}/${APP_NAME}"
+          BIN_NAME="${{ matrix.bin_name }}"
+          ICONSET="${PWD}/AppIcon-${{ matrix.variant }}.iconset"
+
+          rm -rf "${STAGE}" "${ICONSET}"
+          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources" "${DIST}" "${ICONSET}"
+
+          # Combine arm64 + x86_64 into a Universal Mach-O binary
+          lipo -create \
+            -output "${APP_DIR}/Contents/MacOS/${BIN_NAME}" \
+            "seer2-next-client-rs/target/aarch64-apple-darwin/release/seer2-next-client-rs" \
+            "seer2-next-client-rs/target/x86_64-apple-darwin/release/seer2-next-client-rs"
+          chmod +x "${APP_DIR}/Contents/MacOS/${BIN_NAME}"
+          lipo -info "${APP_DIR}/Contents/MacOS/${BIN_NAME}"
+
+          # Build AppIcon.icns from assets/icon-256.png
+          SRC_ICON="seer2-next-client-rs/assets/icon-256.png"
+          sips -z 16 16   "${SRC_ICON}" --out "${ICONSET}/icon_16x16.png" >/dev/null
+          sips -z 32 32   "${SRC_ICON}" --out "${ICONSET}/icon_16x16@2x.png" >/dev/null
+          sips -z 32 32   "${SRC_ICON}" --out "${ICONSET}/icon_32x32.png" >/dev/null
+          sips -z 64 64   "${SRC_ICON}" --out "${ICONSET}/icon_32x32@2x.png" >/dev/null
+          sips -z 128 128 "${SRC_ICON}" --out "${ICONSET}/icon_128x128.png" >/dev/null
+          sips -z 256 256 "${SRC_ICON}" --out "${ICONSET}/icon_128x128@2x.png" >/dev/null
+          sips -z 256 256 "${SRC_ICON}" --out "${ICONSET}/icon_256x256.png" >/dev/null
+          sips -z 512 512 "${SRC_ICON}" --out "${ICONSET}/icon_256x256@2x.png" >/dev/null
+          sips -z 512 512 "${SRC_ICON}" --out "${ICONSET}/icon_512x512.png" >/dev/null
+          iconutil -c icns "${ICONSET}" -o "${APP_DIR}/Contents/Resources/AppIcon.icns"
+
+          cat > "${APP_DIR}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleDevelopmentRegion</key>
+              <string>zh_CN</string>
+              <key>CFBundleDisplayName</key>
+              <string>${{ matrix.display_name }}</string>
+              <key>CFBundleExecutable</key>
+              <string>${BIN_NAME}</string>
+              <key>CFBundleIconFile</key>
+              <string>AppIcon</string>
+              <key>CFBundleIdentifier</key>
+              <string>${{ matrix.bundle_id }}</string>
+              <key>CFBundleInfoDictionaryVersion</key>
+              <string>6.0</string>
+              <key>CFBundleName</key>
+              <string>${{ matrix.display_name }}</string>
+              <key>CFBundlePackageType</key>
+              <string>APPL</string>
+              <key>CFBundleShortVersionString</key>
+              <string>${VERSION}</string>
+              <key>CFBundleVersion</key>
+              <string>${VERSION}</string>
+              <key>CFBundleSupportedPlatforms</key>
+              <array>
+                  <string>MacOSX</string>
+              </array>
+              <key>LSMinimumSystemVersion</key>
+              <string>10.15</string>
+              <key>NSHighResolutionCapable</key>
+              <true/>
+          </dict>
+          </plist>
+          EOF
+
+          plutil -lint "${APP_DIR}/Contents/Info.plist"
+
+          # Ad-hoc sign so Apple Silicon macOS accepts the universal bundle
+          codesign --force --deep --sign - "${APP_DIR}"
+          codesign --verify --deep --strict "${APP_DIR}"
+
+          cp "seer2-next-client-rs/LICENSE.md" "${STAGE}/LICENSE.md"
+          (cd "${STAGE}" && COPYFILE_DISABLE=1 tar -czf "${DIST}/${ARCHIVE_NAME}" "${APP_NAME}" LICENSE.md)
+          ls -lh "${DIST}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-${{ matrix.variant }}
+          path: dist/*.tar.gz
           if-no-files-found: error
 
   release:
     name: Publish GitHub Release
-    needs: [check-version, build]
+    needs: [check-version, build-windows, build-linux, build-macos]
     if: needs.check-version.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
@@ -208,7 +479,14 @@ jobs:
         shell: bash
         working-directory: dist
         run: |
-          sha256sum *.zip > SHA256SUMS.txt
+          set -euo pipefail
+          shopt -s nullglob
+          files=(*.zip *.tar.gz)
+          if (( ${#files[@]} == 0 )); then
+            echo "::error::No release archives found in dist/"
+            exit 1
+          fi
+          sha256sum "${files[@]}" | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
@@ -219,9 +497,27 @@ jobs:
           generate_release_notes: true
           body: |
             ### 下载说明
+
+            **Windows x64**
             - **普通版**：`seer2-next-client-rs-${{ needs.check-version.outputs.tag }}-windows-x64.zip`
             - **120Hz 插值版 (`demo120`)**：`seer2-next-client-rs-${{ needs.check-version.outputs.tag }}-windows-x64-120hz.zip`
-            - **校验文件**：`SHA256SUMS.txt`
+
+            **Linux x64**
+            - **普通版**：`seer2-next-client-rs-${{ needs.check-version.outputs.tag }}-linux-x64.tar.gz`
+            - **120Hz 插值版 (`demo120`)**：`seer2-next-client-rs-${{ needs.check-version.outputs.tag }}-linux-x64-120hz.tar.gz`
+
+            **macOS Universal (Apple Silicon + Intel)**
+            - **普通版**：`seer2-next-client-rs-${{ needs.check-version.outputs.tag }}-macos-universal.tar.gz`
+            - **120Hz 插值版 (`demo120`)**：`seer2-next-client-rs-${{ needs.check-version.outputs.tag }}-macos-universal-120hz.tar.gz`
+            - 首次启动如遇未签名拦截提示，请在终端执行：
+              ```bash
+              xattr -dr com.apple.quarantine "Seer2 Next Client.app"
+              ```
+              （120Hz 版请替换为 `"Seer2 Next Client 120Hz.app"`）
+
+            **校验文件**
+            - `SHA256SUMS.txt`
           files: |
             dist/*.zip
+            dist/*.tar.gz
             dist/SHA256SUMS.txt
